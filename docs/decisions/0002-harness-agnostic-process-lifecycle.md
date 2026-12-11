@@ -1,7 +1,10 @@
 # ADR-0002: Harness-Agnostic Process Lifecycle
 
-- Status: Accepted
+- Status: Superseded by [ADR-0010](./0010-unified-local-lms-service.md) (2026-12-11)
 - Date: 2026-11-10
+
+> [!NOTE]
+> **Superseded:** On 2026-12-11 (`CD-01`, `CD-03`), per-quiz foreground subprocess orchestration (`live-quiz start` stdout outcomes and pause-grace process exit) was replaced by the unified local LMS daemon (`lmsd`) accessed by agents exclusively through the narrow `learningctl` CLI over private UDS IPC. See [ADR-0010](./0010-unified-local-lms-service.md) and [ADR-0012](./0012-unified-encrypted-persistence-and-lifecycle.md). The original historical record is preserved below.
 
 ## Context
 When an AI agent or skill invokes `live-quiz`, the execution must not block agent reasoning indefinitely, yet the agent must be notified when the assessment concludes or suspends. We needed a process coordination mechanism that works cleanly without tight coupling to proprietary agent harnesses, while correctly distinguishing between process exit and assessment completion.

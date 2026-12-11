@@ -1,7 +1,10 @@
 # ADR-0007: Atomic Versioned JSON Export Contract
 
-- Status: Accepted
+- Status: Superseded by [ADR-0011](./0011-immutable-assessments-versioning-and-jcs.md) and [ADR-0012](./0012-unified-encrypted-persistence-and-lifecycle.md) (2026-12-11)
 - Date: 2026-11-10
+
+> [!NOTE]
+> **Superseded:** On 2026-12-11 (`CD-02`, `CD-03`), the `--output <path>` / `CONFLICT_DIFFERENT_ATTEMPT` filesystem export handoff and dual advisory lock pipeline were eliminated by registry-only execution and unified encrypted SQLite persistence. Surviving identity/hashing/versioning invariants (flat `assessment_id`, zero `assessment_version`, `questionnaire_hash = H_q`, RFC 8785 JCS) live in [ADR-0011](./0011-immutable-assessments-versioning-and-jcs.md), and transactional attempt/evaluation persistence lives in [ADR-0012](./0012-unified-encrypted-persistence-and-lifecycle.md). Any future JSON export is a read-only query from `lmsd` (`DEF-04`). The original historical record is preserved below.
 
 ## Context
 When `live-quiz` concludes, it must hand off the assessment evidence to caller workflows (agents, evaluators, or future learning platforms). We needed a durable, forward-compatible integration boundary that does not expose internal SQLite database implementation details.
