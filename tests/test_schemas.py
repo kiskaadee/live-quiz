@@ -656,15 +656,18 @@ def test_attempt_response_rejects_untyped_or_non_json_payloads(invalid_payload: 
 
 
 @pytest.mark.parametrize("field", ["accumulated_active_ns", "wall_clock_duration_ns"])
-def test_attempt_duration_fields_accept_zero_and_reject_negative(field: str) -> None:
-    ok = make_valid_attempt("COMPLETED")
-    ok[field] = 0
-    assert getattr(Attempt.model_validate(ok), field) == 0
+def test_attempt_duration_fields_accept_zero(field: str) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw[field] = 0
+    assert getattr(Attempt.model_validate(raw), field) == 0
 
-    bad = make_valid_attempt("COMPLETED")
-    bad[field] = -1
+
+@pytest.mark.parametrize("field", ["accumulated_active_ns", "wall_clock_duration_ns"])
+def test_attempt_duration_fields_reject_negative(field: str) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw[field] = -1
     with pytest.raises(ValidationError):
-        Attempt.model_validate(bad)
+        Attempt.model_validate(raw)
 
 
 @pytest.mark.parametrize("bad_limit_ns", [-1, 0])
@@ -675,14 +678,13 @@ def test_attempt_time_limit_ns_rejects_non_positive(bad_limit_ns: int) -> None:
         Attempt.model_validate(raw)
 
 
-def test_attempt_time_limit_ns_accepts_min_one_and_null_when_not_timed_out() -> None:
-    ok_one = make_valid_attempt("COMPLETED")
-    ok_one["time_limit_ns"] = 1
-    assert Attempt.model_validate(ok_one).time_limit_ns == 1
-
-    ok_none = make_valid_attempt("COMPLETED")
-    ok_none["time_limit_ns"] = None
-    assert Attempt.model_validate(ok_none).time_limit_ns is None
+@pytest.mark.parametrize("valid_limit_ns", [1, None])
+def test_attempt_time_limit_ns_accepts_valid_non_timed_out_values(
+    valid_limit_ns: int | None,
+) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["time_limit_ns"] = valid_limit_ns
+    assert Attempt.model_validate(raw).time_limit_ns == valid_limit_ns
 
 
 # --- AC-CON-07, CR-04, CR-09, CR-10: Evaluation Evidence-First & Canonical Equality ---
