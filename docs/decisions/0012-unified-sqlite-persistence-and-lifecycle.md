@@ -4,7 +4,7 @@
 - Date: 2026-12-11
 
 ## Context
-Earlier designs split persistence across three separate domains (a separate encrypted registry DB, ephemeral per-attempt SQLite journals with `flock`, and intermediate filesystem staging directories) and layered enterprise DBA machinery (`SQLCipher`, out-of-band key escrow, a 5-step backup catalog, and distributed-style bundle-hash consolidation receipts) onto a single-learner local Linux host. Because [ADR-0004](./0004-questionnaire-rubric-separation.md) and [ADR-0005](./0005-python-fastapi-vite-stack.md) already place local `root` access outside this formative threat model and host full-disk encryption (LUKS) covers physical theft, `lmsd`'s `0600` OS service-user permissions already isolate the database from learner and agent shells. We needed a simple, rock-solid single-database persistence, lifecycle, and backup design.
+Earlier designs split persistence across three separate domains (a separate encrypted registry DB, ephemeral per-attempt SQLite journals with `flock`, and intermediate filesystem staging directories) and layered enterprise DBA machinery (`SQLCipher`, out-of-band key escrow, a 5-step backup catalog, and distributed-style bundle-hash consolidation receipts) onto a single-learner local Linux host. Because [ADR-0004](./0004-questionnaire-rubric-separation.md) and [ADR-0005](./0005-python-fastapi-vite-stack.md) already place local `root` access outside this formative threat model and host full-disk encryption (LUKS) covers physical theft, `lmsd`'s `0600` OS service-user permissions already isolate the database from learner and agent shells. We needed a single-database persistence, lifecycle, and backup design proportionate to this threat model.
 
 ## Decision
 Persist all assessment definitions, active/paused sessions, pre-consolidation records, and canonical consolidated mastery state inside **one OS-wide stdlib `sqlite3` database** (WAL mode, `PRAGMA foreign_keys = ON`, `0600` dedicated OS service-user permissions) owned exclusively by `lmsd`:
@@ -19,13 +19,13 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 2. **Attempt Lifecycle, Crash Recovery & Response State Triad ([ADR-0005](./0005-python-fastapi-vite-stack.md)):**
    - Every answer autosave, pause, submission, and bounded periodic timing checkpoint commits atomically in SQLite (`BEGIN IMMEDIATE`).
    - **Attempt State Transitions:**
-     - `ACTIVE → PAUSED`: Triggered by explicit learner pause, `lmsd` crash/reboot startup reconciliation, or optional idle/disconnect timeout (`DEF-03`); immediately invalidates the active session capability token.
-     - `PAUSED → ACTIVE`: Triggered by explicit learner resume via `learningctl`, which mints a fresh single-use Loopback Session Capability Token.
+     - `ACTIVE → PAUSED`: Triggered by explicit learner pause, `lmsd` crash/reboot startup reconciliation, or optional idle/disconnect timeout (`DEF-03`); immediately invalidates the session token.
+     - `PAUSED → ACTIVE`: Triggered by explicit learner resume via `learningctl`, which mints a fresh single-use session capability token.
      - `ACTIVE / PAUSED → CLOSED_EARLY`: Triggered by explicit learner early termination (in the SPA or via `learningctl`).
      - `ACTIVE → TIMED_OUT`: Triggered lazily inside `BEGIN IMMEDIATE` when elapsed monotonic active time reaches `time_limit_ns`.
      - `ACTIVE → COMPLETED`: Triggered by explicit final submission when every item is in `SUBMITTED` state.
    - **Startup Reconciliation:** On `lmsd` boot, any attempt left in `ACTIVE` state from a prior daemon process or host reboot MUST atomically transition to `PAUSED` at its last committed `accumulated_active_ns` (never subtracting pre-crash or pre-reboot `CLOCK_MONOTONIC` timestamps).
-   - **Terminal States & Response State Triad:** `COMPLETED` requires explicit final submission with every item in `SUBMITTED` state; `TIMED_OUT` and `CLOSED_EARLY` decouple termination from per-item states (they may commit with any mix of `SUBMITTED`, `DRAFT`, and `UNANSWERED` items, including all-`SUBMITTED` if time expires while reviewing). Once any terminal state commits, it is immutable and absorbing.
+   - **Terminal States & Response State Triad:** `COMPLETED` requires explicit final submission with every item in `SUBMITTED` state; `TIMED_OUT` and `CLOSED_EARLY` decouple termination from per-item states (they may commit with any mix of `SUBMITTED`, `DRAFT`, and `UNANSWERED` items, including all-`SUBMITTED` if time expires while reviewing). Once any terminal state commits, it is immutable.
 3. **3-State Interaction Disposition, Derived Sub-Phases & Consolidation Idempotency:**
    - **Definition of Interaction:** An **interaction** is the `1:1` post-attempt workflow state attached to a single terminal `attempt_id` (a reassessment against the same `assessment_id` creates a new `attempt_id` and its own `1:1` interaction).
    - **Three Persisted Dispositions:** Every post-attempt interaction holds one persisted disposition:
@@ -56,13 +56,14 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 - **Separate Ephemeral Journals + Intermediate Filesystem Staging:** Rejected. Required cross-process `flock` inspection/pruning and multi-domain crash reconciliation.
 
 ## Consequences
-- **Positive:** Zero third-party DB driver dependencies (stdlib `sqlite3`); single-store ACID transactions from attempt start to `CONSOLIDATED`; clean 3-state interaction model with pre-evaluation abandonment; non-blocking, crash-safe verified backups; zero `flock`, intermediate staging, or `SQLCipher` operational burden.
-- **Negative / Trade-offs:** Answer autosaves share the WAL SQLite DB with registry operations (negligible contention for a single local learner); off-host backup confidentiality relies on external file encryption (`age`/`restic`) if remote sync is added later.
+- **Positive:** Zero third-party DB driver dependencies (stdlib `sqlite3`); single-store ACID transactions from attempt start to `CONSOLIDATED`; 3-state interaction model with pre-evaluation abandonment; non-blocking, crash-safe verified backups; zero `flock`, intermediate staging, or `SQLCipher` operational burden.
+- **Negative / Trade-offs:** Answer autosaves share the WAL SQLite DB with registry operations (low write contention for a single local learner); off-host backup confidentiality relies on external file encryption (`age`/`restic`) if remote sync is added later.
 
 ## Related Decisions
 - [ADR-0004: Questionnaire and Rubric Isolation](./0004-questionnaire-rubric-separation.md)
 - [ADR-0005: Python/FastAPI Backend and Vite Plus (`vp`) Frontend Stack](./0005-python-fastapi-vite-stack.md)
 - [ADR-0006: Ephemeral SQLite Session Journal & Recovery](./0006-ephemeral-sqlite-session-journal.md) *(Superseded)*
 - [ADR-0007: Atomic Versioned JSON Export Contract](./0007-atomic-json-export-contract.md) *(Superseded)*
+- [ADR-0009: Modular, Portable Reference Skills Collection](./0009-modular-portable-reference-skills.md)
 - [ADR-0010: Unified Local LMS Service, Security Boundary & Offline Validation](./0010-unified-local-lms-service.md)
 - [ADR-0011: Immutable Assessment Pairs, Contract Versioning & Content Integrity](./0011-immutable-assessments-and-relational-integrity.md)

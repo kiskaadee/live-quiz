@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-This directory contains the Architectural Decision Records for the unified local LMS (`live-quiz` repository: `lmsd` + `learningctl` + SPA) and its companion reference skills, following the Markdown Any Decision Record (MADR) format.
+This directory contains the Architecture Decision Records for the unified local LMS (`live-quiz` repository: `lmsd` + `learningctl` + SPA) and its companion reference skills, following the Markdown Any Decision Record (MADR) format.
 
 ## Decision Index
 

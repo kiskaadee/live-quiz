@@ -27,7 +27,7 @@ Provide a modular, portable collection of four reference skills in the repositor
    - **Zero Cryptography in Skills:** Neither `tutor` nor `quiz-evaluator` computes or verifies cryptographic hashes; `lmsd` enforces structural and relational integrity via SQLite foreign keys and immutable rows.
    - **Pre-Flight & Explicit Consent:** `tutor` owns pedagogical reassessment decisions, verifies assessment availability before offering reassessment, and requires explicit learner consent before registering a new assessment or starting a reassessment.
 4. **Objective Modeling, Learning History & Evidence-First Evaluation:**
-   - **Global M:N Curriculum Graph:** Competencies and learning objectives live in a global OS-wide catalog with M:N Competency $\leftrightarrow$ Objective and Assessment $\leftrightarrow$ Objective relationships (Competency $\leftrightarrow$ Assessment is derived), while assessments carry workspace-scoped provenance. Longitudinal mastery is tracked exclusively through shared `learning_objective_id` links (no `assessment_version` lineage).
+   - **Global M:N Curriculum Graph:** Competencies and learning objectives live in a global OS-wide catalog with M:N Competency ↔ Objective and Assessment ↔ Objective relationships (Competency ↔ Assessment is derived), while assessments carry workspace-scoped provenance. Longitudinal mastery is tracked exclusively through shared `learning_objective_id` links (no `assessment_version` lineage).
    - **Exposure vs. Mastery:** Contextual observations (e.g. `INTRODUCED`, `EXPLORED`, `PRACTICED`) are append-only exposure history that `tutor` may record independently of quiz attempts during regular learning dialogues; exposure informs difficulty calibration but is never equated to mastery.
    - **Evidence-First Evaluation Across Response States:** `quiz-evaluator` evaluates `DRAFT` responses against rubric criteria without penalizing draft status (disclosing draft provenance and never speculating on unwritten thoughts) and reports `UNANSWERED` questions as absence of evidence rather than inferred misconception.
 5. **Interaction Lifecycle & Bounded Debrief:**
@@ -47,4 +47,5 @@ Provide a modular, portable collection of four reference skills in the repositor
 - [ADR-0004: Questionnaire and Rubric Isolation](./0004-questionnaire-rubric-separation.md)
 - [ADR-0008: Two-Product Repository Architecture](./0008-two-product-repository-architecture.md)
 - [ADR-0010: Unified Local LMS Service, Security Boundary & Offline Validation](./0010-unified-local-lms-service.md)
+- [ADR-0011: Immutable Assessment Pairs, Contract Versioning & Content Integrity](./0011-immutable-assessments-and-relational-integrity.md)
 - [ADR-0012: Unified SQLite Persistence, Interaction Lifecycle & Verified Backups](./0012-unified-sqlite-persistence-and-lifecycle.md)

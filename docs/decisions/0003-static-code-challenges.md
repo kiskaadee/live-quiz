@@ -1,13 +1,13 @@
 # ADR-0003: Static Code Challenges Without Runtime Execution
 
-- Status: Accepted (Amended 2026-12-12 for Unified Local LMS terminology)
+- Status: Accepted (Amended 2026-12-12)
 - Date: 2026-11-10
 
 ## Context
 Code exercises (completion, refactoring, bug-fixing) are critical for measuring engineering understanding. We needed to decide whether the unified local LMS (`lmsd` + browser SPA) should execute code locally and run test suites, or collect code purely as structured text artifacts.
 
 ## Decision
-Treat all code challenges in the LMS strictly as static text artifacts. The browser SPA provides a rich, syntax-highlighted code editor (e.g. CodeMirror) with read-only context and editable buffers, but there is no "Run" button, local test runner, or subshell code execution in `lmsd` or the SPA. Code submissions are evaluated post-hoc by `quiz-evaluator` against the frozen rubric.
+Treat all code challenges in the LMS strictly as static text artifacts. The browser SPA provides a syntax-highlighted code editor (e.g. CodeMirror) with read-only context and editable buffers, but there is no "Run" button, local test runner, or subshell code execution in `lmsd` or the SPA. Code submissions are evaluated post-hoc by `quiz-evaluator` against the frozen rubric.
 
 ## Alternatives Considered
 - **Local Code Execution Sandbox in the LMS:** Rejected. Introduces substantial security attack surfaces, language runtime dependencies, and complex test-runner orchestration. Crucially, running tests locally provides immediate feedback, turning a blind-pass assessment into an interactive trial-and-error debugging session.

@@ -25,5 +25,6 @@ Additionally:
 - **Negative / Trade-offs:** Requires maintaining clear internal module boundaries inside the LMS (e.g. route/DTO isolation for [ADR-0004](./0004-questionnaire-rubric-separation.md)) and keeping reference skills strictly decoupled from private agent profiles.
 
 ## Related Decisions
+- [ADR-0004: Questionnaire and Rubric Isolation](./0004-questionnaire-rubric-separation.md)
 - [ADR-0009: Modular, Portable Reference Skills Collection](./0009-modular-portable-reference-skills.md)
 - [ADR-0010: Unified Local LMS Service, Security Boundary & Offline Validation](./0010-unified-local-lms-service.md)

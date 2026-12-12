@@ -4,18 +4,19 @@
 - Date: 2026-11-10
 
 ## Context
-The unified local LMS (`lmsd` + `learningctl` + offline `validate`) requires a reliable Linux service, strict schema validation, a loopback HTTP API, and an offline browser SPA that renders rich markdown, Mermaid diagrams, KaTeX equations, and code editors. We needed an implementation stack that minimizes friction, protects the local browser surface, and enforces server-authoritative timing cleanly.
+The unified local LMS (`lmsd` + `learningctl` + offline `validate`) requires a reliable Linux service, strict schema validation, a loopback HTTP API, and an offline browser SPA that renders Markdown, Mermaid diagrams, KaTeX equations, and code editors. We needed an implementation stack that minimizes friction, protects the local browser surface, and enforces server-authoritative timing.
 
 ## Decision
 Implement the unified local LMS using:
 - **Backend, Daemon & CLI:** Python 3.11+, FastAPI, Pydantic v2, stdlib `sqlite3`, managed via `uv` on Linux (the supported runtime platform).
 - **Static Analysis:** Pyright (type checking) and Ruff (linting/formatting).
-- **Frontend & TypeScript Tooling:** Single-page application built via the Rust-powered Vite Plus (`vp`), with all third-party libraries (CodeMirror, Mermaid.js, KaTeX) fully bundled into static assets (`dist/`). `lmsd` mounts and serves `dist/` directly on loopback.
+- **Frontend & TypeScript Tooling:** Single-page application built with Vite Plus (`vp`), with all third-party libraries (CodeMirror, Mermaid.js, KaTeX) bundled into static assets (`dist/`). `lmsd` mounts and serves `dist/` directly on loopback.
 
 ### Localhost HTTP Hardening & Browser Security
 - **Static Token-Gated Loopback Listener:** `lmsd` runs a static loopback-only HTTP listener (`127.0.0.1` / `::1`) that rejects all unauthenticated requests (`403`/`404`) when no session is active (no dynamic bind/unbind socket lifecycle).
 - **Single Active Session Cardinality:** At most **one `ACTIVE` quiz session daemon-wide** is permitted at a time, eliminating cross-tab cookie collisions and matching single-learner monotonic timing.
-- **`Host`/`Origin` & Loopback Session Capability Token Lifecycle:** All HTTP endpoints enforce strict `Host` and `Origin` header validation (mitigating DNS rebinding and cross-origin CSRF) and require an unguessable per-session capability token generated at session start (and freshly minted whenever a `PAUSED` attempt resumes). Launch URLs carrying bootstrap tokens MUST use single-use redemption and emit `Referrer-Policy: no-referrer`; session tokens MUST be invalidated immediately on pause or terminal commit. Exact token transport (launch-URL bootstrap to `HttpOnly` cookie vs. header), entropy length, and HTTP error status codes remain deferred to `DEF-03`.
+- **`Host`/`Origin` & Session Capability Token Lifecycle:** All HTTP endpoints enforce strict `Host` and `Origin` header validation (mitigating DNS rebinding and cross-origin CSRF) and require an unguessable **session capability token** generated at session start (and freshly minted whenever a `PAUSED` attempt resumes). Launch URLs carrying bootstrap tokens MUST use single-use redemption and emit `Referrer-Policy: no-referrer`; session tokens MUST be invalidated immediately on pause or terminal commit.
+- **Deferred Token Mechanics:** Exact session token transport (launch-URL bootstrap to `HttpOnly` cookie vs. header), entropy length, and HTTP error status codes remain deferred to `DEF-03`.
 - **SPA XSS & Content Security Policy:** Because the SPA renders LLM-authored Markdown, Mermaid diagrams, and KaTeX inside the same origin holding the session token, `lmsd` MUST serve a strict Content Security Policy (`default-src 'self'`, no `unsafe-inline` scripts, `connect-src 'self'`), sanitize rendered Markdown HTML, and configure Mermaid with `securityLevel: 'strict'`.
 
 ### Temporal Architecture & Lazy Server-Authoritative Timing
@@ -26,8 +27,8 @@ Implement the unified local LMS using:
    - Any optional idle/disconnect session pause-timeout mechanics remain deferred to `DEF-03`.
 2. **Lazy Serialized Deadline Admission:**
    - No autonomous background `asyncio` watchdog is required. Instead, every session read, autosave, submit, or `learningctl status` call evaluates elapsed active time lazily inside the serialized SQLite write transaction (`BEGIN IMMEDIATE`), sampling `CLOCK_MONOTONIC` *after* acquiring the lock:
-     - $T_{\text{elapsed}} < T_{\text{limit}} \implies$ read/mutation accepted and checkpointed.
-     - $T_{\text{elapsed}} \ge T_{\text{limit}} \implies$ mutation rejected; transaction atomically commits `TIMED_OUT` and invalidates the session token.
+     - `elapsed_active_ns < time_limit_ns` → read/mutation accepted and checkpointed.
+     - `elapsed_active_ns >= time_limit_ns` → mutation rejected; transaction atomically commits `TIMED_OUT` and invalidates the session token.
 3. **Vite Plus Frontend Client Timing Behavior:**
    - **Presentation Only:** The browser treats `lmsd` state as authoritative; countdowns are local display projections from server payloads (triggering a server check when the visual countdown reaches `0`).
    - **Visibility Resync:** When the tab is hidden, local visual ticks pause; upon returning to visibility (`document.visibilityState === 'visible'`) or reconnecting, the SPA immediately fetches current session state to resynchronize without continuous polling.
@@ -41,7 +42,7 @@ Implement the unified local LMS using:
 - **CDN-hosted Frontend Assets:** Rejected. Breaks offline operation.
 
 ## Consequences
-- **Positive:** Pydantic v2 provides strict schema enforcement; `uv` enables hermetic Python environments; bundled `vp` assets guarantee 100% offline operation; loopback hardening + CSP/sanitization closes CSRF, DNS-rebinding, and XSS vectors; lazy deadline evaluation + startup reconciliation eliminates watchdog complexity and reboot-clock bugs.
+- **Positive:** Pydantic v2 provides strict schema enforcement; `uv` enables hermetic Python environments; bundled `vp` assets enable offline operation without network dependencies; loopback hardening + CSP/sanitization closes CSRF, DNS-rebinding, and XSS vectors; lazy deadline evaluation + startup reconciliation eliminates watchdog complexity and reboot-clock bugs.
 - **Negative / Trade-offs:** Requires a frontend `vp` build step during packaging and single-use token-bearing launch URLs when opening a quiz in the browser.
 
 ## Related Decisions
