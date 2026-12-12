@@ -1,0 +1,492 @@
+{
+  "$defs": {
+    "CodeQuestion": {
+      "additionalProperties": false,
+      "description": "Static code editor primitive (zero runtime execution, ADR-0003).",
+      "properties": {
+        "chain_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chain Id"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "initial_buffer": {
+          "title": "Initial Buffer",
+          "type": "string"
+        },
+        "language": {
+          "minLength": 1,
+          "title": "Language",
+          "type": "string"
+        },
+        "objectives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Objectives",
+          "type": "array"
+        },
+        "prompt": {
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "read_only_preamble": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Read Only Preamble"
+        },
+        "stimulus": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stimulus"
+        },
+        "type": {
+          "const": "code",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "prompt",
+        "objectives",
+        "type",
+        "language",
+        "initial_buffer"
+      ],
+      "title": "CodeQuestion",
+      "type": "object"
+    },
+    "MappingItem": {
+      "additionalProperties": false,
+      "description": "Single item or target in a mapping question.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "title": "MappingItem",
+      "type": "object"
+    },
+    "MappingQuestion": {
+      "additionalProperties": false,
+      "description": "Ordered sequencing or key-value association primitive.",
+      "properties": {
+        "chain_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chain Id"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/MappingItem"
+          },
+          "minItems": 2,
+          "title": "Items",
+          "type": "array"
+        },
+        "mapping_mode": {
+          "enum": [
+            "order",
+            "associate"
+          ],
+          "title": "Mapping Mode",
+          "type": "string"
+        },
+        "objectives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Objectives",
+          "type": "array"
+        },
+        "prompt": {
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "stimulus": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stimulus"
+        },
+        "targets": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/MappingItem"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Targets"
+        },
+        "type": {
+          "const": "mapping",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "prompt",
+        "objectives",
+        "type",
+        "mapping_mode",
+        "items"
+      ],
+      "title": "MappingQuestion",
+      "type": "object"
+    },
+    "SelectOption": {
+      "additionalProperties": false,
+      "description": "Single option in a select question.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "title": "SelectOption",
+      "type": "object"
+    },
+    "SelectQuestion": {
+      "additionalProperties": false,
+      "description": "Single-choice or multiple-choice selection primitive.",
+      "properties": {
+        "chain_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chain Id"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "objectives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Objectives",
+          "type": "array"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/SelectOption"
+          },
+          "minItems": 2,
+          "title": "Options",
+          "type": "array"
+        },
+        "prompt": {
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "selection_mode": {
+          "enum": [
+            "single",
+            "multiple"
+          ],
+          "title": "Selection Mode",
+          "type": "string"
+        },
+        "stimulus": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stimulus"
+        },
+        "type": {
+          "const": "select",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "prompt",
+        "objectives",
+        "type",
+        "selection_mode",
+        "options"
+      ],
+      "title": "SelectQuestion",
+      "type": "object"
+    },
+    "TextQuestion": {
+      "additionalProperties": false,
+      "description": "Open-ended single-line or multi-line markdown text primitive.",
+      "properties": {
+        "chain_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chain Id"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "multiline": {
+          "title": "Multiline",
+          "type": "boolean"
+        },
+        "objectives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Objectives",
+          "type": "array"
+        },
+        "placeholder": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Placeholder"
+        },
+        "prompt": {
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "stimulus": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stimulus"
+        },
+        "type": {
+          "const": "text",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "prompt",
+        "objectives",
+        "type",
+        "multiline"
+      ],
+      "title": "TextQuestion",
+      "type": "object"
+    },
+    "TimingPolicy": {
+      "additionalProperties": false,
+      "description": "Explicit timing policy (timed with positive limit, or untimed).",
+      "properties": {
+        "mode": {
+          "enum": [
+            "timed",
+            "untimed"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "time_limit_seconds": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Limit Seconds"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "TimingPolicy",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Public presentation contract (questionnaire.json).",
+  "properties": {
+    "objectives": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Objectives",
+      "type": "array"
+    },
+    "questions": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "code": "#/$defs/CodeQuestion",
+            "mapping": "#/$defs/MappingQuestion",
+            "select": "#/$defs/SelectQuestion",
+            "text": "#/$defs/TextQuestion"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/SelectQuestion"
+          },
+          {
+            "$ref": "#/$defs/TextQuestion"
+          },
+          {
+            "$ref": "#/$defs/CodeQuestion"
+          },
+          {
+            "$ref": "#/$defs/MappingQuestion"
+          }
+        ]
+      },
+      "minItems": 1,
+      "title": "Questions",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "timing": {
+      "$ref": "#/$defs/TimingPolicy"
+    },
+    "title": {
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "title",
+    "objectives",
+    "timing",
+    "questions"
+  ],
+  "title": "Questionnaire",
+  "type": "object"
+}

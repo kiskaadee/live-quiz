@@ -1,0 +1,120 @@
+{
+  "$defs": {
+    "AttemptResponse": {
+      "additionalProperties": false,
+      "description": "Single question response preserving the Response State Triad and objective refs.",
+      "properties": {
+        "objectives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Objectives",
+          "type": "array"
+        },
+        "payload": {
+          "default": null,
+          "title": "Payload"
+        },
+        "question_id": {
+          "minLength": 1,
+          "title": "Question Id",
+          "type": "string"
+        },
+        "response_status": {
+          "enum": [
+            "SUBMITTED",
+            "DRAFT",
+            "UNANSWERED"
+          ],
+          "title": "Response Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "objectives",
+        "response_status"
+      ],
+      "title": "AttemptResponse",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Terminal attempt payload (attempt.json / unified DB record).",
+  "properties": {
+    "accumulated_active_ns": {
+      "minimum": 0,
+      "title": "Accumulated Active Ns",
+      "type": "integer"
+    },
+    "assessment_id": {
+      "minLength": 1,
+      "title": "Assessment Id",
+      "type": "string"
+    },
+    "attempt_id": {
+      "minLength": 1,
+      "title": "Attempt Id",
+      "type": "string"
+    },
+    "responses": {
+      "items": {
+        "$ref": "#/$defs/AttemptResponse"
+      },
+      "minItems": 1,
+      "title": "Responses",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "status": {
+      "enum": [
+        "COMPLETED",
+        "CLOSED_EARLY",
+        "TIMED_OUT"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "time_limit_ns": {
+      "anyOf": [
+        {
+          "exclusiveMinimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Time Limit Ns"
+    },
+    "wall_clock_duration_ns": {
+      "minimum": 0,
+      "title": "Wall Clock Duration Ns",
+      "type": "integer"
+    },
+    "workspace_id": {
+      "minLength": 1,
+      "title": "Workspace Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "attempt_id",
+    "assessment_id",
+    "schema_version",
+    "workspace_id",
+    "status",
+    "accumulated_active_ns",
+    "wall_clock_duration_ns",
+    "responses"
+  ],
+  "title": "Attempt",
+  "type": "object"
+}

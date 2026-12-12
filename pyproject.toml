@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "live-quiz"
+version = "0.1.0"
+description = "Unified local LMS (lmsd + learningctl + SPA) and portable AI assessment skills"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.10,<3.0",
+]
+
+[project.scripts]
+lmsd = "live_quiz.daemon:main"
+learningctl = "live_quiz.cli:main"
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23,<5.0",
+    "pyright>=1.1.390",
+    "pytest>=8.3,<9.0",
+    "ruff>=0.8,<1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/live_quiz"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
