@@ -2,7 +2,7 @@
 
 **Repository:** `live-quiz` (`/home/kiskaadee/Projects/active/live-quiz`)  
 **Products:** Unified Local LMS (`lmsd` daemon + `learningctl` CLI + bundled SPA + offline `validate`) & Reference Skills Collection (`skills/`)  
-**Status:** Reconciled Architectural Baseline (Stage 2 — `ADR-0003`–`0005`, `ADR-0008`–`0012`)
+**Status:** Reconciled Architectural Baseline (Stage 2 + Wave 1 EGM Resolution — `ADR-0003`–`0005`, `ADR-0008`–`0012`)
 
 ---
 
@@ -21,19 +21,19 @@ flowchart TD
         EV["quiz-evaluator (Context-Isolated)"]
     end
 
-    VAL["Offline validate (Draft / Registered-Pair + JCS Hq)"]
-    CTL["learningctl CLI (Black-Box, --json <major>.<minor>)"]
+    VAL["Offline validate (Pydantic strict + extra=forbid)"]
+    CTL["learningctl CLI (Black-Box, --json)"]
 
     subgraph LMS["Unified Local LMS Daemon (lmsd — Dedicated OS Service User)"]
-        IPC["Private Typed UDS IPC"]
-        DB[("Single Encrypted SQLite DB (WAL)\n• Immutable (Q, R) + Hq\n• Active/Paused Attempts\n• Pre-Consolidation Payloads\n• Canonical CONSOLIDATED Ledger")]
-        HTTP["Session-Scoped Loopback HTTP\n(127.0.0.1 / ::1, F-09 Token,\nPublic Q DTOs Only)"]
-        BKP["5-Step Verified Encrypted\nOnline Backups (Out-of-Band Key)"]
+        IPC["Private Typed UDS IPC\n(Rubric State Gate per terminal attempt_id)"]
+        DB[("Single Stdlib SQLite DB (WAL, 0600, FKs ON)\n• Global Competencies/Objectives + Immutable (Q, R)\n• Active/Paused Attempts (max 1 ACTIVE)\n• Pre-Consolidation Payloads (OPEN / ABANDONED)\n• Canonical CONSOLIDATED Ledger")]
+        HTTP["Static Token-Gated Loopback HTTP\n(127.0.0.1 / ::1, F-09 Token, CSP,\nPublic Q DTOs Only)"]
+        BKP["Verified SQLite Online Backups\n(systemd .timer / pre-migration, quick_check)"]
     end
 
     SPA["Learner Browser SPA (Vite Plus / KaTeX / Mermaid / CodeMirror)"]
 
-    QD -->|"Draft / Pair check"| VAL
+    QD -->|"Schema check"| VAL
     LO & QD & TU & EV -->|"Narrow CLI only"| CTL
     CTL --> IPC
     IPC --> DB
@@ -48,86 +48,79 @@ flowchart TD
 
 Per [ADR-0008](./decisions/0008-two-product-repository-architecture.md) and [ADR-0010](./decisions/0010-unified-local-lms-service.md), the repository distributes two decoupled products:
 
-1. **The Unified Local LMS (`lmsd` + `learningctl` + bundled SPA + offline `validate`):** An AI-agnostic local assessment engine and encrypted learning registry running on Linux. It owns immutable `(Q, R)` definitions, workspace provenance, active quiz sessions, monotonic timing, pre-consolidation records, canonical mastery consolidation, and verified encrypted backups.
+1. **The Unified Local LMS (`lmsd` + `learningctl` + bundled SPA + offline `validate`):** An AI-agnostic local assessment engine and SQLite learning registry running on Linux. It owns the global competency/objective catalog, immutable `(Q, R)` definitions, workspace provenance, active quiz sessions, server-authoritative monotonic timing, pre-consolidation records, canonical mastery consolidation, and verified SQLite online backups.
 2. **The Reference Skills Collection (`skills/`):** Four portable markdown agent skills (`learning-objectives`, `quiz-designer`, `quiz-evaluator`, `tutor`) that interact with `lmsd` strictly through the black-box `learningctl` CLI ([ADR-0009](./decisions/0009-modular-portable-reference-skills.md)).
 
 ### Component Boundaries
 
 | Component | Responsibility | Inputs | Outputs | Core Invariants |
 | :--- | :--- | :--- | :--- | :--- |
-| **`lmsd` (Unified LMS Daemon)** | Runs under dedicated OS service user; owns encrypted SQLite DB, UDS IPC, session-scoped loopback HTTP, and verified Online Backups. | UDS IPC from `learningctl`; loopback HTTP from SPA | Public Q DTOs; DB transactions; verified encrypted backups | Strict route/DTO blind-pass isolation (`ADR-0004`); `F-09` loopback/origin/token gating (`ADR-0010`); zero LLM at runtime; serialized writes (`BEGIN IMMEDIATE`). |
-| **`learningctl` (Agent-Facing CLI)** | Narrow domain CLI over UDS IPC (`--json` with per-command `"<major>.<minor>"` `schema_version`). | Agent/user commands, `.learning-workspace` | Structured JSON (`status`, session launch URL, `(R, attempt)` for evaluator, consolidation receipt) | Black-box contract (`learningctl.md`/`--help`); excludes host provisioning, key escrow, DB migration, and backup restore (`S1-14`). |
-| **Offline `validate`** | Standalone authoring/CI validator running Layer 1 `B2.2` strict parsing, schema checks, and RFC 8785 JCS $H_q$ calculation without touching `lmsd` or DB. | Draft or registered `questionnaire.json` / `rubric.json` | Validation result & $H_q$ digest | Clearly distinguishes pre-registration draft validation from registered-pair validation (`CD-02`). |
-| **`learning-objectives`** | Formulates observable, assessable competencies; queries catalog via `learningctl` to propose new objectives and M:N links. | Topic / Goals / Context, catalog via `learningctl` | Proposed objectives & evidence criteria | Canonical identity established by `lmsd`; separates intention from demonstration. |
-| **`quiz-designer`** | Compiles an approved Assessment Brief into coordinated `(Q, R)` contracts; uses offline `validate` and registers via `learningctl`. | Assessment Brief, learner history | Registered `AVAILABLE` `(Q, R)` pair | Max 3-question chains; independent rubrics; explicit behavioral authoring (`S1-03`); `objectives` (`min_length=1`). |
-| **`quiz-evaluator`** | Context-isolated post-hoc evaluation of submitted attempt against frozen rubric. | `(R, attempt)` retrieved via `learningctl` | `evaluation` submitted via `learningctl` | Fresh context (zero chat history); verifies `assessment_id` & $H_q$ correspondence (`S1-06`); evaluates `DRAFT` evidence without penalty. |
-| **`tutor`** | Facilitates learning, runs read-only `learningctl status` once at init, obtains learner consent, leads bounded Socratic debrief, commits consolidation. | Learner dialogue, `learningctl status` & history | Consolidated learning interaction & observations | Zero crypto in `tutor` (`S1-06`); cannot auto-finalize/auto-abort `REGISTERING` (`S1-11`); pre-flight `AVAILABLE` + runtime support (`S1-04`). |
+| **`lmsd` (Unified LMS Daemon)** | Runs under dedicated OS service user (`0600` DB); owns stdlib `sqlite3` DB, UDS IPC, static token-gated loopback HTTP, and off-loop verified backups. | UDS IPC from `learningctl`; loopback HTTP from SPA | Public Q DTOs; ACID DB transactions; verified SQLite backups | Strict route/DTO blind-pass isolation (`ADR-0004`); UDS rubric state gate (`D-4`); `F-09` + CSP (`ADR-0005`); max 1 `ACTIVE` session (`D-5`); no idle-exit while `ACTIVE` (`D-7`). |
+| **`learningctl` (Agent-Facing CLI)** | Narrow domain CLI over UDS IPC (`--json` with single global CLI format version). | Agent/user commands, `.learning-workspace` | Structured JSON (`status`, session launch URL, `(R, attempt)` for terminal `attempt_id`, consolidation status) | Black-box contract (`learningctl.md`/`--help`); excludes host provisioning, DB migration, and backup restore (`S1-14`); `status --all` succeeds outside a workspace (`D-7`). |
+| **Offline `validate`** | Standalone authoring/CI validator running Pydantic `strict=True` + `extra="forbid"` checks without touching `lmsd` or DB. | `questionnaire.json`, `rubric.json` | Validation result (and optional stdlib audit fingerprint) | Single validation mode (`Z-1`); no daemon or DB required (`CD-02`). |
+| **`learning-objectives`** | Formulates observable, assessable competencies; queries global catalog via `learningctl` to propose new objectives and M:N links. | Topic / Goals / Context, global catalog | Proposed objectives & evidence criteria | Canonical identity established by `lmsd`; separates intention from demonstration. |
+| **`quiz-designer`** | Compiles an approved Assessment Brief into coordinated `(Q, R)` contracts; uses offline `validate` and registers atomically via `learningctl`. | Assessment Brief, learner history | Registered `AVAILABLE` `(Q, R)` pair | Max 3-question chains; independent rubrics; explicit behavioral authoring (`S1-03`); `objectives` (`min_length=1`). |
+| **`quiz-evaluator`** | Context-isolated post-hoc evaluation of a terminal attempt against its frozen rubric. | `(R, attempt)` retrieved via `learningctl` for a terminal `attempt_id` | `evaluation` bound to `attempt_id`, submitted via `learningctl` | Fresh context (zero chat history); zero SHA-256 hex verification (`Z-2`); evaluates `DRAFT` evidence without penalty. |
+| **`tutor`** | Facilitates learning, runs read-only `learningctl status` once at init, obtains learner consent, leads bounded Socratic debrief, commits consolidation. | Learner dialogue, `learningctl status` & history | Consolidated learning interaction & observations | Zero crypto in `tutor`; explicit learner consent before registration or reassessment (`BL-01`). |
 
 ---
 
-## 3. Immutable Assessment Pairs, Contract Versioning & JCS Integrity
+## 3. Immutable Assessment Pairs, Contract Versioning & Relational Integrity
 
-Per [ADR-0011](./decisions/0011-immutable-assessments-versioning-and-jcs.md), assessments follow four core contracts and cryptographic/versioning invariants:
+Per [ADR-0011](./decisions/0011-immutable-assessments-versioning-and-jcs.md), assessments follow four core contracts and relational/versioning invariants:
 
 ### 3.1 Four Versioned Contracts
-1. **`questionnaire.json` (Public Presentation Contract):** Contains `schema_version`, `assessment_id` (required for all registered/executable assessments; omitted only in pre-registration offline draft `validate`), explicit `objectives` (`min_length=1` for executable assessments), timing policy, question IDs, markdown prompts, Mermaid diagrams, KaTeX equations, interaction primitives, options, and code stubs. Enforces recursive `extra="forbid"` and `strict=True` across all nested models (`ADR-0004`, `B2.1`).
-2. **`rubric.json` (Private Evaluation Contract):** Embeds `assessment_id` and `expected_questionnaire_hash` ($H_q$). Contains observable criteria (Complete / Partial / Insufficient), failure modes, misconception signatures, and deterministic mappings to canonical `learning_objective_id`s. Stored inside `lmsd`'s encrypted DB and supplied only to `quiz-evaluator` via `learningctl` after attempt submission.
-3. **Attempt Record (Durable Execution Evidence):** Persisted inside `lmsd`'s unified DB ([ADR-0012](./decisions/0012-unified-encrypted-persistence-and-lifecycle.md)). Records `attempt_id`, `assessment_id`, `questionnaire_hash` ($H_q$), contract-version provenance (`DEF-01`), `workspace_id`, terminal status (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), active/wall-clock durations, and responses preserving question-to-objective references verbatim. Every response records its state via the **Response State Triad**:
+1. **`questionnaire.json` (Public Presentation Contract):** Contains integer `schema_version` (starting at `1`), explicit `objectives` (`min_length=1`), timing policy, question IDs, markdown prompts, Mermaid diagrams, KaTeX equations, interaction primitives, options, and code stubs. Enforces recursive `extra="forbid"` and `strict=True` across all nested Pydantic models (`ADR-0004`, `Z-2`).
+2. **`rubric.json` (Private Evaluation Contract):** Contains expected answers, observable criteria (Complete / Partial / Insufficient), failure modes, misconception signatures, and deterministic mappings to canonical `learning_objective_id`s. Stored inside `lmsd`'s SQLite DB and supplied only to `quiz-evaluator` via `learningctl` for a specific terminal `attempt_id` when no `ACTIVE`/`PAUSED` attempt exists for that `assessment_id` (`D-4`).
+3. **Attempt Record (Durable Execution Evidence):** Persisted inside `lmsd`'s unified DB ([ADR-0012](./decisions/0012-unified-encrypted-persistence-and-lifecycle.md)). Records `attempt_id`, `assessment_id`, `schema_version` provenance (`DEF-01`), `workspace_id`, terminal status (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), active/wall-clock durations, and responses preserving question-to-objective references verbatim. Every response records its state via the **Response State Triad**:
    - `SUBMITTED`: Explicitly confirmed by the learner (including explicit blank submissions).
    - `DRAFT`: Latest acknowledged autosave payload preserved at termination (represents acknowledged learner input; untouched empty fields remain `UNANSWERED`).
    - `UNANSWERED`: Zero acknowledged learner input recorded (payload is `null`).
-   - *Lifecycle Constraints:* `COMPLETED` requires every item to be `SUBMITTED`; `CLOSED_EARLY` and `TIMED_OUT` require at least one item to be `DRAFT` or `UNANSWERED`. Once a terminal state commits under `BEGIN IMMEDIATE`, it is strictly immutable and absorbing.
-4. **`evaluation` Record (Diagnostic Assessment Report):** Submitted by `quiz-evaluator` via `learningctl`. Contains criterion-level attainment correlated deterministically to canonical objective references, failure-mode classifications (`CONCEPTUAL`, `LOGICAL`, `SYNTACTIC`, `OMISSION`, `REGRESSION`), misconception hypotheses, and debrief probes.
+   - *Lifecycle Constraints (`D-1`):* `COMPLETED` requires explicit final submission with every item in `SUBMITTED` state. `CLOSED_EARLY` and `TIMED_OUT` decouple termination from per-item states and may commit with any combination of `SUBMITTED`, `DRAFT`, and `UNANSWERED` items (including all-`SUBMITTED` if time expires while reviewing). Once a terminal state commits under `BEGIN IMMEDIATE`, it is strictly immutable and absorbing.
+4. **`evaluation` Record (Diagnostic Assessment Report):** Submitted by `quiz-evaluator` via `learningctl`, explicitly bound to `attempt_id` with `1:1` uniqueness (`D-3`). Contains criterion-level attainment correlated deterministically to canonical objective references, failure-mode classifications (`CONCEPTUAL`, `LOGICAL`, `SYNTACTIC`, `OMISSION`, `REGRESSION`), misconception hypotheses, and debrief probes.
    - *Response State Triad Rules:* Explicit blank `SUBMITTED` is graded as an intentional empty response; `DRAFT` is evaluated as available learning evidence without automatic penalty (disclosing draft provenance and never speculating on unwritten thoughts); `UNANSWERED` reports absence of evidence without inferring misconception.
 
-### 3.2 Flat Identity, Registration Lifecycle & 3-Layer JCS Hashing
-- **No `assessment_version` or Lineage (`BL-01`, `BL-02`, `S1-08`):** Modifying either $Q$ or $R$ requires registering a fresh pair under a new flat `assessment_id`. `assessment_version` is omitted from day one and rejected fail-closed (`extra="forbid"`). Longitudinal mastery is tracked exclusively via M:N `learning_objective_id` links.
-- **Two-Phase Registration (`BL-07`, `S1-11`):** `REGISTERING` $\to$ `AVAILABLE` / `ABORTED`. `assessment_id` is allocated in `REGISTERING` before final $H_q$ calculation and is never reused. Incomplete `REGISTERING` entries have no TTL expiry and appear under `incomplete_registrations` in `learningctl status`. `ABORTED` purges unverified draft payloads while retaining permanent `assessment_id` reservation and admin audit metadata (hidden from learner `status`/`--all`).
-- **3-Layer RFC 8785 JCS Pipeline (`B2.1`–`B2.3`, `S1-06`, `S1-07`):**
-  1. **Layer 1 (`B2.2` strict parser, scoped to `questionnaire.json`):** Valid UTF-8 without BOM; reject unpaired surrogates and Unicode noncharacters; no Unicode normalization (preserve exact code points); reject duplicate keys after unescaping; reject `NaN`/`Infinity`/`-Infinity`; reject float/exponent lexical tokens (`600.0`, `1e0`, `1e400`) and enforce integers in $[-(2^{53}-1), +(2^{53}-1)]$. (Integer-only restriction does not apply to attempt/evaluation payloads.)
-  2. **Layer 2 (Full RFC 8785 JCS):** Established RFC 8785 library operating on the raw Layer 1 JSON tree (never Pydantic's `model_dump()`). Canonical UTF-8 bytes are persisted alongside $H_q$ in `lmsd`.
-  3. **Layer 3 (`SHA-256`):** Lowercase hex digest $H_q$. Verified by a mandatory raw-byte CI conformance suite (`DEF-02`).
-
-### 3.3 Unified 4-Pillar Contract Versioning (`S1-01`–`S1-05`)
-- `questionnaire.json`'s top-level `schema_version` (covered by $H_q$) governs (1) structure/validation, (2) frozen omitted-field semantics, (3) assessment-significant runtime interpretation, and (4) questionnaire-defined response semantics—excluding cosmetic UI and internal refactoring.
-- All assessment-significant configuration must be explicitly authored (`S1-03`); omission is allowed only for frozen *"absent / not applicable"* semantics; schemas distinguish absent keys, `null`, and `[]`.
-- Normative specs are permanently frozen per `schema_version`. Runtime support retires only at major releases after deprecation notice, failing closed with `UNSUPPORTED_SCHEMA_VERSION`. Historical `AVAILABLE` pairs remain retained ($\text{Runnable}(A) = \text{RegistryAvailable}(A) \land \text{EngineSupports}(A.\text{schema\_version})$), historical evaluations stay independent, and in-place pair rewrites or Registry-side `clone-upgrade` commands are prohibited (`S1-05`).
+### 3.2 Flat Identity, Atomic Registration & Relational Integrity
+- **No `assessment_version` or Lineage (`BL-01`, `BL-02`, `S1-08`):** Modifying either $Q$ or $R$ requires registering a fresh pair under a new flat `assessment_id`. `assessment_version` is omitted from day one and rejected fail-closed (`extra="forbid"`). Competencies and objectives live in a global catalog; longitudinal mastery is tracked exclusively via M:N `learning_objective_id` links (`D-7`).
+- **Single-Transaction Atomic Registration (`Z-1`):** `learningctl register Q R` executes in one `BEGIN IMMEDIATE` transaction inside `lmsd`, validating $(Q, R)$ strictly, allocating `assessment_id`, and committing `AVAILABLE` atomically (rolling back cleanly on any failure).
+- **Relational 4-Way Integrity (`Z-2`, `D-3`):** `PRAGMA foreign_keys = ON`, immutable rows, and `1:1` `attempt_id` evaluation uniqueness enforce 4-way $(Q, R, \text{attempt}, \text{evaluation})$ correspondence natively in SQLite. Optional audit fingerprints on $Q$ use stdlib `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False)` + `SHA-256`.
+- **Simple Fail-Closed Versioning (`Z-5(a)`, `S1-03`, `S1-05`):** `questionnaire.json` uses integer `schema_version: 1`, failing closed (`UNSUPPORTED_SCHEMA_VERSION`) on unknown versions. All assessment-significant configuration must be explicitly authored; in-place pair rewrites and `clone-upgrade` commands are prohibited.
 
 ---
 
-## 4. Assessment Administration, Security & Interaction Model
+## 4. Assessment Administration, Security & Timing Model
 
 ### 4.1 Composable Interaction Primitives & Chaining
 - Four canonical primitives rendered by the offline Vite Plus (`vp`) SPA ([ADR-0005](./decisions/0005-python-fastapi-vite-stack.md)): `select` (radio/checkbox), `text` (single/multi-line markdown), `code` (static CodeMirror/Monaco editor with **zero runtime code execution**, [ADR-0003](./decisions/0003-static-code-challenges.md)), and `mapping` (ordering/association).
 - Maximum **3 questions per chain**; shared stimulus allowed, with independent rubrics and sufficient canonical context to prevent compound penalization.
 
-### 4.2 Blind Pass, Route/DTO Isolation & `F-09` Localhost Security
+### 4.2 Blind Pass, Route/DTO Isolation, UDS State Gate & `F-09` Hardening
 - **Blind Pass ([ADR-0004](./decisions/0004-questionnaire-rubric-separation.md)):** Zero immediate correctness feedback or hints during administration.
-- **Route/DTO Isolation (`CD-01`):** Quiz HTTP handlers inside `lmsd` serialize strictly the active session's public questionnaire DTOs and accept response mutations, with zero access to `rubric.json`, grading logic, DB credentials, or unrelated workspaces/assessments.
-- **Loopback + `F-09` Gating (`ADR-0010`, `ADR-0005`):** Quiz HTTP binds strictly to loopback (`127.0.0.1` / `::1`), enables/authorizes exposure only for active sessions, validates `Host`/`Origin` headers (preventing DNS rebinding and cross-origin CSRF), and requires an unguessable per-session capability token for session access and all state-mutating calls.
-- **Server-Authoritative Monotonic Timing (`ADR-0005`):** Active time accumulates via `CLOCK_MONOTONIC` (`accumulated_active_ns` against immutable `time_limit_ns`) and halts during OS suspend. Every autosave/submit endpoint re-checks the deadline inside `BEGIN IMMEDIATE` after acquiring the write lock so delayed watchdogs can never admit late submissions. The browser SPA pauses visual ticks when hidden and resyncs via Page Visibility on return.
+- **Route/DTO Isolation (`CD-01`):** Quiz HTTP handlers inside `lmsd` serialize strictly the single active session's public questionnaire DTOs and accept response mutations, with zero access to `rubric.json`, grading logic, or unrelated workspaces/assessments.
+- **UDS Rubric State Gate (`D-4`):** Rubric retrieval via `learningctl` is scoped strictly to a specific terminal `attempt_id` and fails closed if any `ACTIVE` or `PAUSED` attempt exists for that `assessment_id`.
+- **Static Token-Gated Loopback HTTP & Browser Hardening (`F-09`, `D-5`, `D-7`, `Z-5(d)`):** `lmsd` runs a static loopback listener (`127.0.0.1` / `::1`) rejecting unauthenticated requests when no session is active; enforces **at most one `ACTIVE` session daemon-wide**; validates `Host`/`Origin` headers; requires an unguessable per-session capability token (single-use bootstrap redemption, `Referrer-Policy: no-referrer`, invalidated immediately on pause/termination); and enforces strict CSP (`default-src 'self'`, no `unsafe-inline` scripts, `connect-src 'self'`), sanitized Markdown HTML, and Mermaid `securityLevel: 'strict'`.
+- **Lazy Server-Authoritative Monotonic Timing & Crash Recovery (`ADR-0005`, `D-2`, `Z-5(c)`):** Active time accumulates via `CLOCK_MONOTONIC` (`accumulated_active_ns` against immutable `time_limit_ns`, halting during OS suspend) with bounded periodic checkpoints while `ACTIVE`. No background `asyncio` watchdog is needed: every session read, autosave, submit, or `learningctl status` call evaluates the deadline lazily inside `BEGIN IMMEDIATE` after acquiring the write lock. On `lmsd` startup after crash or reboot, any attempt found `ACTIVE` from a prior process/boot atomically transitions to `PAUSED` at its last committed `accumulated_active_ns`. The browser SPA pauses visual ticks when hidden and resyncs via Page Visibility on return.
 
 ---
 
-## 5. Unified Encrypted Persistence, Lifecycle & Verified Backups
+## 5. Unified SQLite Persistence, Lifecycle & Verified Backups
 
-Per [ADR-0012](./decisions/0012-unified-encrypted-persistence-and-lifecycle.md), `lmsd` owns **one OS-wide encrypted SQLite database** (WAL mode; `SQLCipher` candidate) with strict logical table separation:
+Per [ADR-0012](./decisions/0012-unified-encrypted-persistence-and-lifecycle.md), `lmsd` owns **one OS-wide stdlib `sqlite3` database** (WAL mode, `PRAGMA foreign_keys = ON`, `0600` dedicated OS service-user permissions) with strict logical table separation:
 
-1. **Immutable Definitions:** Registered `(Q, R)` canonical JCS bytes + $H_q$, `REGISTERING` entries, `ABORTED` tombstones, workspaces (`.learning-workspace`, rejecting Git root), competencies, and objectives.
-2. **Active & Paused Sessions:** In-progress answers, monotonic timing checkpoints, and direct foreign-key reference to the immutable `(assessment_id, H_q)` pair in the same DB. Paused attempts whose `schema_version` was later retired are preserved and surfaced in `learningctl status` without silent discard or reinterpretation (`S1-04`).
-3. **Pre-Consolidation Payloads:** Submitted attempts, `quiz-evaluator` evaluations, and lightweight structured debrief checkpoints (never full chat transcripts). Retained across `ABANDONED` without auto-revival.
-4. **Canonical Consolidated Ledger:** Finalized `CONSOLIDATED` mastery records, append-only lifecycle events, and bundle-bound idempotency receipts. Mastery queries read exclusively from `CONSOLIDATED` tables.
+1. **Global Catalog & Immutable Definitions:** Global competencies/objectives, workspaces (`.learning-workspace`, rejecting Git root), and immutable registered `(Q, R)` pairs (`AVAILABLE`).
+2. **Active & Paused Sessions:** In-progress answers, monotonic timing checkpoints, and direct foreign-key reference to `assessment_id`.
+3. **Pre-Consolidation Payloads:** Terminal attempts, `1:1` `attempt_id`-bound evaluations, and lightweight structured debrief checkpoints (never full chat transcripts). Retained across `ABANDONED` without auto-revival.
+4. **Canonical Consolidated Ledger:** Finalized `CONSOLIDATED` mastery records and contextual observations. Mastery queries read exclusively from `CONSOLIDATED` tables.
 
-### 5.1 Interaction Lifecycle, Derived `awaiting_evaluation` & Consolidation
-- **Five Canonical States (`BL-09`):** `PENDING_DEBRIEF`, `DEFERRED`, `PENDING_CONSOLIDATION`, `CONSOLIDATED`, and `ABANDONED`.
-- **Derived Read-Only `awaiting_evaluation`:** Surfaced by `learningctl status` strictly when a submitted attempt exists in the unified DB without a corresponding evaluation record. Never persisted as a 6th state, never a transition target, and causes zero DB mutation or automatic evaluation.
-- **Reversible Abandonment:** Separates append-only historical events from current disposition; `ABANDONED` is hidden from default `status` and `--all` and transitions to `DEFERRED` or a new attempt only on explicit learner request.
-- **Atomic Bundle-Bound Consolidation (`S1-06`, `S1-17`):** Verifies full 4-way $(Q, R, \text{attempt}, \text{evaluation})$ correspondence and commits `CONSOLIDATED` + an idempotency receipt bound to the complete normalized `(attempt, evaluation, Tutor observations)` bundle in one ACID transaction (identical retries return the existing receipt; mismatched retries fail closed).
+### 5.1 3-State Interaction Lifecycle & Relational Consolidation (`Z-5(b)`, `D-3`, `D-6`, `D-7`)
+- **Three Persisted Dispositions:** `OPEN` (with nullable `deferred_at` timestamp for learner-deferred debriefs), `CONSOLIDATED`, and `ABANDONED` (reversible on explicit learner request; hidden from default `status` and `--all`, discoverable via an opt-in listing mode in `DEF-04`).
+- **Derived Read-Only Sub-Phases:** For `OPEN` interactions, `learningctl status` derives `awaiting_evaluation` (terminal attempt present, `evaluation` row absent) vs. `awaiting_debrief` (both present) purely from DB state with zero mutation.
+- **Pre-Evaluation Abandonment (`D-6`):** Learners may explicitly transition an unevaluated terminal attempt in `OPEN` (`awaiting_evaluation`) directly to `ABANDONED`.
+- **Atomic Consolidation Idempotency (`Z-5(b)`):** Commits `CONSOLIDATED` in one `BEGIN IMMEDIATE` transaction after verifying relational `(Q, R, attempt_id, evaluation)` links, enforcing idempotency via `UNIQUE(attempt_id)` (returning `ALREADY_CONSOLIDATED` on duplicate calls).
 
-### 5.2 Fail-Closed Taxonomy, Key Isolation & 5-Step Verified Backups
-- **Workspace & DB Errors (`S1-10`):** Same-dir `learningctl init` is idempotent for validly registered markers; unknown markers fail closed (`UNREGISTERED_WORKSPACE_MARKER`). DB/daemon failures classify deterministically into `NOT_PROVISIONED`, `MISSING_OR_LOCKED`, `CORRUPT`, `MIGRATION_REQUIRED`, and `UNSUPPORTED_SCHEMA`. Schema migrations are explicit out-of-band admin operations gated on a freshly verified backup.
-- **Out-of-Band Key Isolation (`S1-15`):** Encryption keys live outside workspaces and backup directories, strictly inaccessible to `learningctl`. Key unavailability is reported as a recoverability failure, never DB corruption.
-- **5-Step Verified Online Backups (`S1-15`):** Stage encrypted Online Backup snapshot $\to$ independently reopen with DB engine & key $\to$ run integrity + schema/metadata checks $\to$ atomically promote into verified catalog (discard staging on failure) $\to$ never prune the last verified recovery point. Explicitly separates *artifact integrity*, *cryptographic recoverability*, and *operational recoverability*.
+### 5.2 Fail-Closed Taxonomy & Simple Verified SQLite Online Backups (`S1-10`, `Z-3`, `Z-4`, `D-7`)
+- **Workspace & DB Errors (`S1-10`):** Same-dir `learningctl init` is idempotent for validly registered markers; unknown markers fail closed (`UNREGISTERED_WORKSPACE_MARKER`). DB/daemon failures classify deterministically into `NOT_PROVISIONED`, `MISSING_OR_LOCKED`, `CORRUPT`, `MIGRATION_REQUIRED`, and `UNSUPPORTED_SCHEMA`. Schema migrations are explicit admin commands gated on a pre-migration verified backup.
+- **Verified Online Backups (`Z-4`, `D-7`):** Triggered before migrations and via an external systemd `.timer`, executed off the `asyncio` event loop via `conn.backup()` to a temp file **on the same filesystem** → `PRAGMA quick_check` → `fsync` file → atomic `os.replace()` → `fsync` parent directory (never overwriting the last verified backup on failure). Off-host backup sync, if added later, encrypts backup files externally (`age`/`restic`).
 
 ---
 
@@ -143,9 +136,8 @@ Per [ADR-0012](./decisions/0012-unified-encrypted-persistence-and-lifecycle.md),
 ## 7. Explicitly Deferred Implementation Boundaries
 
 The following engineering specifications remain intentionally unresolved until post-Stage-3 implementation (`S3-01`):
-- **`DEF-01`:** Exact field names and `.schema.json` specs (`questionnaire.json`, `rubric.json`, attempt payload incl. contract-version provenance, `evaluation.json`) and recursive `extra="forbid"` / `strict=True` negative nesting tests.
-- **`DEF-02`:** Concrete Python RFC 8785 library selection (`rfc8785` / `jcs` candidates) and raw-byte CI conformance test vectors.
-- **`DEF-03`:** Exact `F-09` capability-token transport, entropy, HTTP error status codes, session idle/disconnect pause-timeout mechanics, and offline `validate` CLI flags/output schema.
-- **`DEF-04`:** Exact `.learning-workspace` metadata, `learningctl` subcommand/flag spellings, JSON schemas (`status`, `awaiting_evaluation`, retired-version fields, consolidation receipt, structured debrief checkpoint, optional read-only export), and `learningctl.md`.
-- **`DEF-05`:** Exact `lmsd` systemd `.socket`/`.service` units, session-scoped HTTP listener lifecycle, UDS path/group/modes, private IPC wire framing, XDG paths, encrypted DB driver (`SQLCipher` candidate), backup integrity-check primitive, credential storage, admin key-escrow/migrate/restore tooling, backup schedule/retention, and external sync target.
+- **`DEF-01`:** Exact field names and `.schema.json` specs (`questionnaire.json`, `rubric.json`, attempt payload incl. `schema_version` provenance, `evaluation.json`) and recursive `extra="forbid"` / `strict=True` negative nesting tests. *(Note: former `DEF-02` RFC 8785 JCS library & raw-byte conformance suite is retired by `Z-2`.)*
+- **`DEF-03`:** Exact `F-09` capability-token transport, entropy, HTTP error status codes, optional session idle/disconnect pause-timeout mechanics, and offline `validate` CLI flags/output schema.
+- **`DEF-04`:** Exact `.learning-workspace` metadata, `learningctl` subcommand/flag spellings, global CLI JSON format version, JSON schemas (`status`, `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief`, opt-in `ABANDONED` listing, structured debrief checkpoint, optional read-only export), and `learningctl.md`.
+- **`DEF-05`:** Exact `lmsd` systemd `.socket`/`.service`/`.timer` units, UDS path/group/modes, private IPC wire framing, XDG paths, admin migrate/restore tooling, backup retention count, and optional external off-host backup encryption/sync (`age`/`restic`).
 - **`I9-01` (Issue #9 — Separate Milestone):** Companion skill portability details, single-agent execution fallbacks, `learningctl.md` operating contract, and optional Tutor UX guidance.

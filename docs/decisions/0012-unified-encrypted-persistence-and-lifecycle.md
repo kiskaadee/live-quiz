@@ -1,53 +1,56 @@
-# ADR-0012: Unified Encrypted SQLite Persistence, Interaction Lifecycle & Verified Backups
+# ADR-0012: Unified SQLite Persistence, Interaction Lifecycle & Verified Backups
 
-- Status: Accepted (Supersedes [ADR-0006](./0006-ephemeral-sqlite-session-journal.md) and file-export handoff scope of [ADR-0007](./0007-atomic-json-export-contract.md))
+- Status: Accepted (Supersedes [ADR-0006](./0006-ephemeral-sqlite-session-journal.md) and file-export handoff scope of [ADR-0007](./0007-atomic-json-export-contract.md); Revised 2026-12-12 for Wave 1 EGM Resolution)
 - Date: 2026-12-11
 
 ## Context
-Earlier designs split persistence across three separate domains: an encrypted Learning Registry database, ephemeral per-attempt SQLite journals with `flock` lockfiles (`ADR-0006`), and pre-consolidation filesystem staging directories (`S1-16`/`S1-17`). That topology required cross-domain crash reconciliation, lockfile pruning rules, and a separate encryption/permissions/backup lifecycle for staged files. Under `CD-03`, we collapsed all persistence into `lmsd`'s single OS-wide encrypted SQLite database while preserving canonical mastery purity, crash-safe active sessions, reversible abandonment, and verified encrypted backups.
+Earlier designs split persistence across three separate domains (encrypted registry DB, ephemeral per-attempt SQLite journals with `flock`, and `E1` filesystem staging) and layered enterprise DBA machinery (`SQLCipher`, out-of-band key escrow, a 5-step backup catalog, and distributed-style bundle-hash consolidation receipts) onto a single-learner local Linux host. Because `ADR-0004` and `ADR-0005` already place local `root` access outside this formative threat model and host full-disk encryption (LUKS) covers physical theft, `lmsd`'s `0600` OS service-user permissions already isolate the database from learner and agent shells. We needed a simple, rock-solid single-database persistence, lifecycle, and backup design.
 
 ## Decision
-Persist all assessment definitions, active/paused sessions, pre-consolidation records, and canonical consolidated mastery state inside **one OS-wide encrypted SQLite database** (WAL mode; `SQLCipher` remains a candidate, not a selected driver) owned exclusively by `lmsd` (`CD-03`, `BL-06`, `BL-09`, `S1-04`, `S1-15`, `S1-17`):
+Persist all assessment definitions, active/paused sessions, pre-consolidation records, and canonical consolidated mastery state inside **one OS-wide stdlib `sqlite3` database** (WAL mode, `PRAGMA foreign_keys = ON`, `0600` dedicated OS service-user permissions) owned exclusively by `lmsd` (`CD-03`, `BL-06`, `BL-09`, `D-1`–`D-3`, `D-6`, `D-7`, `Z-3`, `Z-4`, `Z-5(b)`):
 
-1. **Strict Logical Table Separation & Canonical Purity (`CD-03`, `BL-09`):**
-   - Within the single encrypted DB, logically distinct tables separate:
-     1. **Immutable Definitions:** Registered `(Q, R)` pairs (canonical JCS UTF-8 bytes + $H_q$), `REGISTERING` entries, `ABORTED` tombstones, workspaces, competencies, and objectives ([ADR-0011](./0011-immutable-assessments-versioning-and-jcs.md)).
-     2. **Active & Paused Sessions:** In-progress attempt state, answer drafts/submissions, monotonic active-time scalar (`accumulated_active_ns`), immutable `time_limit_ns`, and a direct reference to the immutable `(assessment_id, H_q)` definition in the same DB (eliminating duplicated external journal snapshots).
-     3. **Pre-Consolidation Payloads:** Submitted attempt records, post-hoc `evaluation` records submitted by `quiz-evaluator` via `learningctl`, and lightweight structured debrief checkpoints (never full chat transcripts).
-     4. **Canonical Consolidated Ledger:** Finalized `CONSOLIDATED` mastery records, append-only lifecycle events, and bundle-bound idempotency receipts.
-   - Mastery and competency queries read **exclusively** from `CONSOLIDATED` canonical records; unconsolidated and `ABANDONED` rows never pollute canonical mastery state.
-2. **Crash-Safe Active Sessions & Retired-Version Visibility (`S1-04`, `CD-03`, `ADR-0005`):**
-   - Every answer autosave, pause, submission, and monotonic timing checkpoint commits atomically in SQLite (`BEGIN IMMEDIATE`), preserving durability across crashes, tab refreshes, and system sleep.
-   - `learningctl status` (`--json`, `--all`) is a single read-only query against `lmsd` with zero mutation side effects.
-   - Active and paused attempts whose `schema_version` has since been retired by an engine upgrade are **never** silently discarded or reinterpreted; `learningctl status` surfaces them as recoverable (via a supporting engine release) but not executable by the currently installed engine (`S1-04`).
-3. **Interaction Lifecycle, Derived `awaiting_evaluation` & Reversible Abandonment (`BL-09`, `S1-17`, `CD-03`):**
-   - **Five Canonical States:** `PENDING_DEBRIEF`, `DEFERRED`, `PENDING_CONSOLIDATION`, `CONSOLIDATED`, and `ABANDONED`.
-   - **Derived Read-Only `awaiting_evaluation`:** When `learningctl status` observes a submitted attempt record in the unified DB whose corresponding evaluation record is absent, it surfaces a strictly derived, read-only `awaiting_evaluation` classification—never persisted as a 6th lifecycle state, never a transition target, and causing zero DB mutation or automatic evaluation. Any inconsistent or malformed state is surfaced explicitly as an anomaly.
-   - **Reversible Abandonment:** Abandonment separates append-only historical events from reversible current disposition. `ABANDONED` interactions remain hidden from default `learningctl status` and `--all`; their pre-consolidation payloads (submitted attempt, evaluation, structured debrief checkpoints) remain retained in the encrypted DB without authorizing automatic revival (reconsideration to `DEFERRED` or a new attempt requires an explicit learner request).
-   - **Atomic Bundle-Bound Consolidation:** Before committing `CONSOLIDATED`, `lmsd` verifies full 4-way $(Q, R, \text{attempt}, \text{evaluation})$ correspondence (`S1-06`). The `CONSOLIDATED` transition and its idempotency receipt commit in a single ACID transaction bound to the complete normalized `(attempt, evaluation, Tutor observations)` bundle: identical retries return the existing receipt, while mismatched retries fail closed.
-4. **Out-of-Band Key Isolation & Verified Encrypted Backups (`BL-06`, `S1-15`):**
-   - **Non-TPM Key Isolation:** Encryption key material is protected outside workspaces and separate from DB backup directories, and is strictly inaccessible via `learningctl` (out-of-band admin escrow/import only). Key loss or unavailability is reported as a recoverability failure, never misclassified as DB corruption.
-   - **5-Step Stage-Then-Verify Backup Pipeline:** `lmsd` produces encrypted-to-encrypted Online Backup API snapshots on schedule and before disruptive operations (`S1-10` schema migrations):
-     1. Write staged encrypted snapshot via Online Backup API.
-     2. Independently reopen the staged snapshot using the selected DB engine and key.
-     3. Run engine-specific integrity checks and verify expected schema version and essential metadata.
-     4. Atomically promote the staged snapshot into the verified backup catalog (discarding staging on failure).
-     5. Never prune or discard the last verified recovery point on backup or verification failure.
-   - **Three Distinct Recovery Guarantees:** Preserve explicit separation between (a) **artifact integrity** (staged snapshot passes keyed integrity/schema verification), (b) **cryptographic recoverability** (required key material remains available alongside valid backups), and (c) **operational recoverability** (admin restore procedures and periodic restore drills, not required before every backup promotion).
+1. **Strict Logical Table Separation & Canonical Purity (`CD-03`, `BL-09`, `D-7`):**
+   - Within the single SQLite DB, logically distinct tables separate:
+     1. **Global Catalog & Immutable Definitions:** Global competencies and learning objectives (`D-7`), workspaces, and immutable registered `(Q, R)` pairs (`AVAILABLE`, with workspace-scoped provenance; [ADR-0011](./0011-immutable-assessments-versioning-and-jcs.md)).
+     2. **Active & Paused Sessions:** In-progress attempt state, answer drafts/submissions, monotonic active-time scalar (`accumulated_active_ns`), immutable `time_limit_ns`, and a foreign-key reference to the immutable `assessment_id` in the same DB.
+     3. **Pre-Consolidation Payloads:** Terminal attempt records (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), `1:1` `evaluation` records bound to `attempt_id` (`D-3`), and lightweight structured debrief checkpoints (never full chat transcripts).
+     4. **Canonical Consolidated Ledger:** Finalized `CONSOLIDATED` mastery records and contextual learning observations.
+   - Mastery and competency queries read **exclusively** from `CONSOLIDATED` canonical records; `OPEN` and `ABANDONED` rows never pollute canonical mastery state.
+2. **Crash-Safe Active Sessions & Startup Reconciliation (`D-1`, `D-2`, `ADR-0005`):**
+   - Every answer autosave, pause, submission, and bounded periodic timing checkpoint commits atomically in SQLite (`BEGIN IMMEDIATE`).
+   - **Startup Reconciliation (`D-2`):** On `lmsd` boot, any attempt left in `ACTIVE` state from a prior daemon process or host reboot MUST atomically transition to `PAUSED` at its last committed `accumulated_active_ns` (never subtracting pre-crash or pre-reboot `CLOCK_MONOTONIC` timestamps).
+   - **Attempt Terminal States & Response State Triad (`D-1`):** `COMPLETED` requires explicit final submission with every item in `SUBMITTED` state; `TIMED_OUT` and `CLOSED_EARLY` decouple termination from per-item states (they may commit with any mix of `SUBMITTED`, `DRAFT`, and `UNANSWERED` items, including all-`SUBMITTED` if time expires while reviewing). Once any terminal state commits, it is immutable and absorbing.
+3. **3-State Interaction Disposition, Derived Sub-Phases & Consolidation Idempotency (`Z-5(b)`, `D-3`, `D-6`, `D-7`):**
+   - **Three Persisted Dispositions:** Every post-attempt interaction holds one persisted disposition:
+     - `OPEN`: Active pre-consolidation interaction (carries a lightweight nullable `deferred_at` timestamp when the learner defers debrief, so `tutor` can track deferred debriefs without extra persisted states).
+     - `CONSOLIDATED`: Finalized canonical mastery record.
+     - `ABANDONED`: Reversible disposition hidden from default `learningctl status` and `--all` (discoverable via an explicit opt-in listing mode in `DEF-04`), retaining its payloads without automatic revival; reconsideration back to `OPEN` or starting a new attempt requires an explicit learner request.
+   - **Derived Read-Only Sub-Phases:** For `OPEN` interactions, `learningctl status` derives the sub-phase purely from unified DB state with zero mutation:
+     - `awaiting_evaluation`: Terminal attempt exists in the DB, `evaluation` row for `attempt_id` is absent.
+     - `awaiting_debrief`: Both terminal attempt and `evaluation` row for `attempt_id` exist.
+   - **Pre-Evaluation Abandonment (`D-6`):** Because `OPEN` covers both sub-phases, a learner may explicitly transition an unevaluated terminal attempt (e.g. an empty `TIMED_OUT` attempt in `awaiting_evaluation`) directly to `ABANDONED`.
+   - **Relational Consolidation Idempotency (`Z-5(b)`, `D-3`):** `lmsd` verifies that the terminal `attempt_id` and its `1:1` `evaluation` belong to the same immutable `assessment_id` via foreign keys and commits `CONSOLIDATED` in one `BEGIN IMMEDIATE` transaction. Consolidation idempotency is enforced by `UNIQUE(attempt_id)` on the canonical consolidation table, returning `ALREADY_CONSOLIDATED` on duplicate calls (eliminating distributed-style bundle-hash receipts).
+4. **Simple Verified SQLite Online Backups (`Z-3`, `Z-4`, `D-7`):**
+   - **OS Isolation Without Live DB Encryption (`Z-3`):** Stdlib `sqlite3` is protected at rest on the host by `lmsd`'s `0600` dedicated OS service-user permissions (preventing learner/agent shell access) and host full-disk encryption (LUKS). If off-host backup sync is added later, backup files are encrypted externally (e.g. `age` or `restic`).
+   - **Simple Verified Online Backup Pipeline (`Z-4`, `D-7`):** Triggered before schema migrations (`S1-10`) and on schedule via an external systemd `.timer` (never relying solely on an in-process timer). Executed **off the `asyncio` event loop** (worker thread/process) using SQLite's Online Backup API (`conn.backup()`):
+     1. Stage backup to a temporary file **on the same filesystem** as the backup destination (preventing cross-mount `EXDEV` rename failures).
+     2. Run `PRAGMA quick_check` against the staged backup.
+     3. `fsync` the staged file, atomically promote via `os.replace()`, and `fsync` the parent directory—discarding staging on failure and never overwriting the last verified backup.
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
-- **`DEF-03`:** Session idle/disconnect pause-timeout mechanics (`CLOCK_BOOTTIME` / `boot_id` if needed).
-- **`DEF-04`:** Exact `learningctl status` JSON schema (including retired-version paused-attempt fields and `awaiting_evaluation` representation), consolidation normalization/digest/receipt schema, structured debrief checkpoint schema, and optional read-only JSON export.
-- **`DEF-05`:** Encrypted DB driver selection (`SQLCipher` candidate), concrete backup integrity-check primitive, credential storage (`LoadCredentialEncrypted=` vs. keyfile), admin key-escrow/migrate/restore tooling, backup schedule, retention thresholds, and external sync target.
+- **`DEF-03`:** Optional session idle/disconnect pause-timeout mechanics.
+- **`DEF-04`:** Exact `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and optional read-only JSON export.
+- **`DEF-05`:** Exact systemd `.timer` backup schedule, retention count, admin migrate/restore commands, and optional external off-host backup encryption/sync (`age`/`restic`).
 
 ## Alternatives Considered
-- **Separate Ephemeral SQLite Journals + `E1` Filesystem Staging (`ADR-0006`, former `S1-16`/`S1-17`):** Rejected via `CD-03`. Required cross-process `flock` inspection/pruning, separate `E1` at-rest encryption/permissions/backups, and multi-domain crash reconciliation.
-- **Two SQLite Databases Inside `lmsd` (Canonical DB + Working/Session DB):** Rejected via `CD-03`. Reintroduces cross-DB two-phase commit/crash recovery at consolidation time and a second encryption/migration/backup lifecycle.
-- **Bundling Wrapped Key Material Inside DB Backups:** Rejected (`S1-15`). Violates key separation and turns backup exposure into full rubric/history compromise.
+- **Live `SQLCipher` DB Encryption & Out-of-Band Key Escrow (`Z-3` Rejected):** Adds heavy native packaging friction (especially on NixOS/Python) and permanent key-loss risk without closing a threat-model gap when `0600` OS service permissions isolate learner/agent shells, LUKS covers physical theft, and local `root` is outside the threat model.
+- **5-Step Verified Backup Catalog & 3-Guarantee Taxonomy (`Z-4` Rejected):** Enterprise DBA overhead unnecessary for a single-learner local SQLite DB of a few megabytes.
+- **5 Persisted Interaction States + Bundle-Hash Receipts (`Z-5(b)` Rejected):** Distributed-network machinery unnecessary over local UDS IPC to an ACID SQLite DB where `UNIQUE(attempt_id)` and a nullable `deferred_at` timestamp handle idempotency and deferral cleanly.
+- **Separate Ephemeral Journals + `E1` Filesystem Staging (`CD-03` Rejected):** Required cross-process `flock` inspection/pruning and multi-domain crash reconciliation.
 
 ## Consequences
-- **Positive:** True single-store ACID transactions from attempt start to `CONSOLIDATED`; automatic at-rest encryption, permissions, and verified Online Backup coverage for all active and pre-consolidation data; eliminates `flock` and `E1` filesystem failure modes; single-query read-only `learningctl status`.
-- **Negative / Trade-offs:** Answer autosaves share the encrypted WAL database with registry operations (negligible contention for a single local learner with serialized `lmsd` writes); encrypted backups include unconsolidated/abandoned JSON payloads (minimal single-learner footprint).
+- **Positive:** Zero third-party DB driver dependencies (stdlib `sqlite3`); single-store ACID transactions from attempt start to `CONSOLIDATED`; clean 3-state interaction model with pre-evaluation abandonment; non-blocking, crash-safe verified backups; zero `flock`, `E1`, or `SQLCipher` operational burden.
+- **Negative / Trade-offs:** Answer autosaves share the WAL SQLite DB with registry operations (negligible contention for a single local learner); off-host backup confidentiality relies on external file encryption (`age`/`restic`) if remote sync is added later.
 
 ## Related Decisions
 - [ADR-0004: Questionnaire and Rubric Isolation](./0004-questionnaire-rubric-separation.md)
@@ -55,4 +58,4 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 - [ADR-0006: Ephemeral SQLite Session Journal & Recovery](./0006-ephemeral-sqlite-session-journal.md) *(Superseded)*
 - [ADR-0007: Atomic Versioned JSON Export Contract](./0007-atomic-json-export-contract.md) *(Superseded)*
 - [ADR-0010: Unified Local LMS Service, Security Boundary & Offline Validation](./0010-unified-local-lms-service.md)
-- [ADR-0011: Immutable Assessment Pairs, Contract Versioning & RFC 8785 JCS Integrity](./0011-immutable-assessments-versioning-and-jcs.md)
+- [ADR-0011: Immutable Assessment Pairs, Contract Versioning & Content Integrity](./0011-immutable-assessments-versioning-and-jcs.md)
