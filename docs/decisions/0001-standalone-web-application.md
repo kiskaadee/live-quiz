@@ -4,7 +4,7 @@
 - Date: 2026-11-10
 
 > [!NOTE]
-> **Superseded:** On 2026-12-11 (`CD-01`, `CD-02`), the standalone ephemeral web-application runtime (`live-quiz start --questionnaire <path>`) was collapsed into the unified local LMS daemon (`lmsd`) with registry-only execution and offline `validate`. Rich browser DOM rendering (Mermaid, KaTeX, code editors) is preserved under [ADR-0005](./0005-python-fastapi-vite-stack.md) and [ADR-0010](./0010-unified-local-lms-service.md). The original historical record is preserved below.
+> **Superseded:** On 2026-12-11, the standalone ephemeral web-application runtime (`live-quiz start --questionnaire <path>`) was collapsed into the unified local LMS daemon (`lmsd`) with registry-only execution and offline `validate`. Rich browser DOM rendering (Mermaid, KaTeX, code editors) is preserved under [ADR-0005](./0005-python-fastapi-vite-stack.md) and [ADR-0010](./0010-unified-local-lms-service.md). The original historical record is preserved below.
 
 ## Context
 Interactive assessments in an engineering learning environment require rendering rich visual diagrams (Mermaid flowcharts/sequence diagrams), mathematical notation (KaTeX), syntax-highlighted code editors with read-only context and editable buffers, and drag-and-drop or ordering widgets. We needed to choose the presentation layer and execution modality for the quiz runtime.
