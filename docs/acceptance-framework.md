@@ -2,7 +2,7 @@
 
 **Repository:** `live-quiz`  
 **Architectural Baseline:** [docs/architecture.md](./architecture.md) and active ADRs ([Decision Index](./decisions/README.md): [ADR-0003](./decisions/0003-static-code-challenges.md)–[0005](./decisions/0005-python-fastapi-vite-stack.md), [ADR-0008](./decisions/0008-two-product-repository-architecture.md)–[0012](./decisions/0012-unified-sqlite-persistence-and-lifecycle.md))  
-**Status:** Draft (`S3-01`)
+**Status:** Approved (`S3-01`, 2026-12-12)
 
 ---
 

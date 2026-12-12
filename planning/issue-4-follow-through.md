@@ -105,7 +105,7 @@ In `step 850`, a runaway assistant response simulated synthetic `<USER_REQUEST>`
 
 | Task ID | Expected Deliverable | Dependencies | Relevant Decision IDs | Explicit Completion Condition | Status | Resulting Artifact |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`S3-01`** | **Derive Verifiable Acceptance Criteria:** Translate reconciled `docs/architecture.md` and `ADR-0003`–`0005`, `0008`–`0012` into falsifiable acceptance criteria (preserving the boundary between architectural guarantees and deferred implementation details `DEF-01`, `DEF-03`–`DEF-05`, `I9-01`). | `S2-06` | Issues #1–#8, `A`–`E2`, `CD-01`–`CD-03`, Wave 1–3 EGM | Acceptance criteria document authored, verified traceable to ADRs, and approved by user. | `READY_FOR_USER_APPROVAL` (drafted 2026-12-12) | [docs/acceptance-framework.md](../docs/acceptance-framework.md) |
+| **`S3-01`** | **Derive Verifiable Acceptance Criteria:** Translate reconciled `docs/architecture.md` and `ADR-0003`–`0005`, `0008`–`0012` into falsifiable acceptance criteria (preserving the boundary between architectural guarantees and deferred implementation details `DEF-01`, `DEF-03`–`DEF-05`, `I9-01`). | `S2-06` | Issues #1–#8, `A`–`E2`, `CD-01`–`CD-03`, Wave 1–3 EGM | Acceptance criteria document authored, verified traceable to ADRs, and approved by user. | `COMPLETED` (`USER_EXPLICIT`, 2026-12-12) | [docs/acceptance-framework.md](../docs/acceptance-framework.md) |
 
 ---
 
