@@ -8,6 +8,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -19,6 +20,7 @@
         },
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
@@ -28,12 +30,14 @@
         },
         "language": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Language",
           "type": "string"
         },
         "objectives": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -42,6 +46,7 @@
         },
         "prompt": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Prompt",
           "type": "string"
         },
@@ -61,6 +66,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -93,11 +99,13 @@
       "properties": {
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
         "label": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Label",
           "type": "string"
         }
@@ -117,6 +125,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -128,6 +137,7 @@
         },
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
@@ -150,6 +160,7 @@
         "objectives": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -158,6 +169,7 @@
         },
         "prompt": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Prompt",
           "type": "string"
         },
@@ -165,6 +177,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -180,6 +193,7 @@
               "items": {
                 "$ref": "#/$defs/MappingItem"
               },
+              "minItems": 2,
               "type": "array"
             },
             {
@@ -212,11 +226,13 @@
       "properties": {
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
         "label": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Label",
           "type": "string"
         }
@@ -236,6 +252,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -247,12 +264,14 @@
         },
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
         "objectives": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -269,6 +288,7 @@
         },
         "prompt": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Prompt",
           "type": "string"
         },
@@ -284,6 +304,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -318,6 +339,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -329,6 +351,7 @@
         },
         "id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Id",
           "type": "string"
         },
@@ -339,6 +362,7 @@
         "objectives": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -349,6 +373,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -360,6 +385,7 @@
         },
         "prompt": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Prompt",
           "type": "string"
         },
@@ -367,6 +393,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -407,6 +434,7 @@
         "time_limit_seconds": {
           "anyOf": [
             {
+              "exclusiveMinimum": 0,
               "type": "integer"
             },
             {
@@ -430,6 +458,7 @@
     "objectives": {
       "items": {
         "minLength": 1,
+        "pattern": "\\S",
         "type": "string"
       },
       "minItems": 1,
@@ -476,6 +505,7 @@
     },
     "title": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Title",
       "type": "string"
     }

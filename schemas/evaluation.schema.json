@@ -30,12 +30,14 @@
         },
         "criterion_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Criterion Id",
           "type": "string"
         },
         "debrief_probes": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "title": "Debrief Probes",
@@ -68,6 +70,7 @@
           "anyOf": [
             {
               "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             {
@@ -79,11 +82,13 @@
         },
         "objective_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Objective Id",
           "type": "string"
         },
         "question_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Question Id",
           "type": "string"
         },
@@ -115,11 +120,13 @@
   "properties": {
     "assessment_id": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Assessment Id",
       "type": "string"
     },
     "attempt_id": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Attempt Id",
       "type": "string"
     },

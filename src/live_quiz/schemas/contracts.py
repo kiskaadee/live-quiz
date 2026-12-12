@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import Field, model_validator
 
@@ -16,11 +16,12 @@ from live_quiz.schemas.base import (
     UnsupportedSchemaVersionError,
 )
 
-NonEmptyStr = Annotated[str, Field(min_length=1)]
+NonEmptyStr = Annotated[str, Field(min_length=1, pattern=r"\S")]
 FailureMode = Literal["CONCEPTUAL", "LOGICAL", "SYNTACTIC", "OMISSION", "REGRESSION"]
 ResponseStatus = Literal["SUBMITTED", "DRAFT", "UNANSWERED"]
 AttemptTerminalStatus = Literal["COMPLETED", "CLOSED_EARLY", "TIMED_OUT"]
 AttainmentLevel = Literal["COMPLETE", "PARTIAL", "INSUFFICIENT", "NO_EVIDENCE"]
+ResponsePayload = str | list[str] | dict[str, str] | None
 
 
 # --- Questionnaire (Public Presentation Contract) ---
@@ -30,12 +31,12 @@ class TimingPolicy(StrictBaseModel):
     """Explicit timing policy (timed with positive limit, or untimed)."""
 
     mode: Literal["timed", "untimed"]
-    time_limit_seconds: int | None = None
+    time_limit_seconds: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_timing_consistency(self) -> TimingPolicy:
         if self.mode == "timed":
-            if self.time_limit_seconds is None or self.time_limit_seconds <= 0:
+            if self.time_limit_seconds is None:
                 raise ValueError("timed mode requires time_limit_seconds > 0")
         elif self.time_limit_seconds is not None:
             raise ValueError("untimed mode requires time_limit_seconds to be null")
@@ -73,6 +74,13 @@ class SelectQuestion(_QuestionBase):
     selection_mode: Literal["single", "multiple"]
     options: list[SelectOption] = Field(min_length=2)
 
+    @model_validator(mode="after")
+    def _validate_unique_option_ids(self) -> SelectQuestion:
+        ids = [opt.id for opt in self.options]
+        if len(ids) != len(set(ids)):
+            raise ValueError("option ids must be unique within a select question")
+        return self
+
 
 class TextQuestion(_QuestionBase):
     """Open-ended single-line or multi-line markdown text primitive."""
@@ -97,12 +105,23 @@ class MappingQuestion(_QuestionBase):
     type: Literal["mapping"]
     mapping_mode: Literal["order", "associate"]
     items: list[MappingItem] = Field(min_length=2)
-    targets: list[MappingItem] | None = None
+    targets: list[MappingItem] | None = Field(default=None, min_length=2)
 
     @model_validator(mode="after")
-    def _validate_targets(self) -> MappingQuestion:
-        if self.mapping_mode == "associate" and (self.targets is None or len(self.targets) < 2):
-            raise ValueError("associate mapping_mode requires at least 2 targets")
+    def _validate_items_and_targets(self) -> MappingQuestion:
+        item_ids = [item.id for item in self.items]
+        if len(item_ids) != len(set(item_ids)):
+            raise ValueError("item ids must be unique within a mapping question")
+
+        if self.mapping_mode == "order":
+            if self.targets is not None:
+                raise ValueError("order mapping_mode requires targets to be null")
+        else:
+            if self.targets is None:
+                raise ValueError("associate mapping_mode requires at least 2 targets")
+            target_ids = [t.id for t in self.targets]
+            if len(target_ids) != len(set(target_ids)):
+                raise ValueError("target ids must be unique within a mapping question")
         return self
 
 
@@ -144,14 +163,17 @@ class Questionnaire(StrictBaseModel):
         return self
 
 
-def validate_questionnaire(raw: Mapping[str, Any]) -> Questionnaire:
-    """Validate a questionnaire payload, failing closed on unsupported schema_version."""
-    version = raw.get("schema_version")
+def validate_questionnaire(raw: Any) -> Questionnaire:
+    """Validate a questionnaire payload, failing closed on non-mappings or bad schema_version."""
+    if not isinstance(raw, Mapping):
+        return Questionnaire.model_validate(raw)
+    mapping = cast(Mapping[str, Any], raw)
+    version: Any = mapping.get("schema_version")
     if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
         raise UnsupportedSchemaVersionError(
             f"UNSUPPORTED_SCHEMA_VERSION: expected {SUPPORTED_SCHEMA_VERSION}, got {version!r}"
         )
-    return Questionnaire.model_validate(raw)
+    return Questionnaire.model_validate(mapping)
 
 
 def audit_fingerprint(questionnaire: Questionnaire) -> str:
@@ -203,20 +225,25 @@ class Rubric(StrictBaseModel):
 
 
 def validate_pair(questionnaire: Questionnaire, rubric: Rubric) -> None:
-    """Verify deterministic correspondence between a questionnaire and its rubric."""
-    question_ids = {q.id for q in questionnaire.questions}
-    declared_objectives = set(questionnaire.objectives)
+    """Verify per-question objective alignment and complete question coverage for (Q, R)."""
+    question_objectives = {q.id: set(q.objectives) for q in questionnaire.questions}
+    covered_questions: set[str] = set()
     for criterion in rubric.criteria:
-        if criterion.question_id not in question_ids:
+        if criterion.question_id not in question_objectives:
             raise ValueError(
                 f"rubric criterion '{criterion.criterion_id}' references unknown "
                 f"question_id '{criterion.question_id}'"
             )
-        if criterion.objective_id not in declared_objectives:
+        if criterion.objective_id not in question_objectives[criterion.question_id]:
             raise ValueError(
-                f"rubric criterion '{criterion.criterion_id}' references unknown "
-                f"objective_id '{criterion.objective_id}'"
+                f"rubric criterion '{criterion.criterion_id}' references objective_id "
+                f"'{criterion.objective_id}' not declared on question '{criterion.question_id}'"
             )
+        covered_questions.add(criterion.question_id)
+
+    uncovered = sorted(set(question_objectives) - covered_questions)
+    if uncovered:
+        raise ValueError(f"rubric does not cover all questionnaire questions: {uncovered}")
 
 
 # --- Attempt (Durable Execution Evidence) ---
@@ -228,14 +255,14 @@ class AttemptResponse(StrictBaseModel):
     question_id: NonEmptyStr
     objectives: list[NonEmptyStr] = Field(min_length=1)
     response_status: ResponseStatus
-    payload: Any = None
+    payload: ResponsePayload = None
 
     @model_validator(mode="after")
     def _validate_triad_payload(self) -> AttemptResponse:
         if self.response_status == "UNANSWERED" and self.payload is not None:
             raise ValueError("UNANSWERED response must have null payload")
-        if self.response_status == "DRAFT" and self.payload is None:
-            raise ValueError("DRAFT response must carry a non-null acknowledged payload")
+        if self.response_status in ("SUBMITTED", "DRAFT") and self.payload is None:
+            raise ValueError(f"{self.response_status} response must carry a non-null payload")
         return self
 
 
@@ -254,6 +281,13 @@ class Attempt(StrictBaseModel):
 
     @model_validator(mode="after")
     def _validate_terminal_invariants(self) -> Attempt:
+        question_ids = [r.question_id for r in self.responses]
+        if len(question_ids) != len(set(question_ids)):
+            raise ValueError("response question_id values must be unique within an attempt")
+
+        if self.status == "TIMED_OUT" and self.time_limit_ns is None:
+            raise ValueError("TIMED_OUT attempt requires non-null time_limit_ns")
+
         if self.status == "COMPLETED":
             non_submitted = [
                 r.question_id for r in self.responses if r.response_status != "SUBMITTED"
@@ -292,8 +326,23 @@ class CriterionEvaluation(StrictBaseModel):
                 raise ValueError(
                     "UNANSWERED criterion must not infer a misconception_hypothesis"
                 )
-        if self.response_status == "DRAFT" and not self.draft_provenance_disclosed:
-            raise ValueError("DRAFT criterion must disclose draft provenance")
+            if self.failure_mode is not None:
+                raise ValueError("UNANSWERED criterion must not assign a failure_mode")
+            if self.draft_provenance_disclosed:
+                raise ValueError(
+                    "UNANSWERED criterion must set draft_provenance_disclosed=False"
+                )
+        else:
+            if self.attainment == "NO_EVIDENCE":
+                raise ValueError(
+                    f"{self.response_status} criterion must not report attainment='NO_EVIDENCE'"
+                )
+            if self.response_status == "DRAFT" and not self.draft_provenance_disclosed:
+                raise ValueError("DRAFT criterion must disclose draft provenance")
+            if self.response_status == "SUBMITTED" and self.draft_provenance_disclosed:
+                raise ValueError(
+                    "SUBMITTED criterion must set draft_provenance_disclosed=False"
+                )
         return self
 
 

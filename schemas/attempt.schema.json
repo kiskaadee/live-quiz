@@ -7,6 +7,7 @@
         "objectives": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -14,11 +15,32 @@
           "type": "array"
         },
         "payload": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
           "title": "Payload"
         },
         "question_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Question Id",
           "type": "string"
         },
@@ -51,11 +73,13 @@
     },
     "assessment_id": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Assessment Id",
       "type": "string"
     },
     "attempt_id": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Attempt Id",
       "type": "string"
     },
@@ -101,6 +125,7 @@
     },
     "workspace_id": {
       "minLength": 1,
+      "pattern": "\\S",
       "title": "Workspace Id",
       "type": "string"
     }

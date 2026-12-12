@@ -6,16 +6,19 @@
       "properties": {
         "COMPLETE": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Complete",
           "type": "string"
         },
         "INSUFFICIENT": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Insufficient",
           "type": "string"
         },
         "PARTIAL": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Partial",
           "type": "string"
         }
@@ -37,11 +40,13 @@
         },
         "criterion_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Criterion Id",
           "type": "string"
         },
         "expected_answer": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Expected Answer",
           "type": "string"
         },
@@ -63,6 +68,7 @@
         "misconception_signatures": {
           "items": {
             "minLength": 1,
+            "pattern": "\\S",
             "type": "string"
           },
           "title": "Misconception Signatures",
@@ -70,11 +76,13 @@
         },
         "objective_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Objective Id",
           "type": "string"
         },
         "question_id": {
           "minLength": 1,
+          "pattern": "\\S",
           "title": "Question Id",
           "type": "string"
         }

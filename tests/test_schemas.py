@@ -1,4 +1,4 @@
-"""TDD test suite for DEF-01 strict Pydantic v2 contract schemas and JSON Schema export."""
+"""Hardened TDD suite for DEF-01 strict Pydantic v2 contracts and JSON Schema parity."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import jsonschema
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from live_quiz.schemas import (
     Attempt,
@@ -78,6 +78,24 @@ def make_valid_questionnaire() -> dict[str, Any]:
     }
 
 
+def make_valid_associate_question() -> dict[str, Any]:
+    return {
+        "id": "q5",
+        "type": "mapping",
+        "prompt": "Match each HTTP status code to its meaning.",
+        "objectives": ["obj-etag"],
+        "mapping_mode": "associate",
+        "items": [
+            {"id": "i1", "label": "304"},
+            {"id": "i2", "label": "200"},
+        ],
+        "targets": [
+            {"id": "t1", "label": "Not Modified"},
+            {"id": "t2", "label": "OK"},
+        ],
+    }
+
+
 def make_valid_rubric() -> dict[str, Any]:
     return {
         "schema_version": 1,
@@ -110,6 +128,32 @@ def make_valid_rubric() -> dict[str, Any]:
                 },
                 "failure_modes": ["CONCEPTUAL", "OMISSION"],
                 "misconception_signatures": ["Treats stale-while-revalidate as hard expiry"],
+            },
+            {
+                "criterion_id": "c3",
+                "question_id": "q3",
+                "objective_id": "obj-cache-control",
+                "expected_answer": "return {'Cache-Control': 'public, max-age=60'}",
+                "attainment_levels": {
+                    "COMPLETE": "Sets valid Cache-Control header.",
+                    "PARTIAL": "Sets header with minor syntax flaw.",
+                    "INSUFFICIENT": "Leaves header empty or invalid.",
+                },
+                "failure_modes": ["SYNTACTIC"],
+                "misconception_signatures": ["Omits max-age directive"],
+            },
+            {
+                "criterion_id": "c4",
+                "question_id": "q4",
+                "objective_id": "obj-etag",
+                "expected_answer": "i1, i2",
+                "attainment_levels": {
+                    "COMPLETE": "Orders request before 304 response.",
+                    "PARTIAL": "N/A for two items.",
+                    "INSUFFICIENT": "Reverses order.",
+                },
+                "failure_modes": ["LOGICAL"],
+                "misconception_signatures": ["Confuses client and server turn order"],
             },
         ],
     }
@@ -178,30 +222,39 @@ def make_valid_evaluation() -> dict[str, Any]:
     }
 
 
-# --- Happy Path ---
-
-
-def test_valid_contracts_parse_and_validate_pair() -> None:
-    q = validate_questionnaire(make_valid_questionnaire())
-    r = Rubric.model_validate(make_valid_rubric())
-    a = Attempt.model_validate(make_valid_attempt("COMPLETED"))
-    e = Evaluation.model_validate(make_valid_evaluation())
-
-    validate_pair(q, r)
-    assert q.schema_version == 1
-    assert len(q.questions) == 4
-    assert a.status == "COMPLETED"
-    assert e.attempt_id == "att-001"
-
-
-# --- AC-CON-01: Recursive extra="forbid" & strict=True Negative-Nesting Suite ---
-
-
 def _set_nested(doc: dict[str, Any], path: tuple[str | int, ...], key: str, value: Any) -> None:
     target: Any = doc
     for segment in path:
         target = target[segment]
     target[key] = value
+
+
+# --- Happy Path ---
+
+
+def test_questionnaire_accepts_all_four_primitives() -> None:
+    q = validate_questionnaire(make_valid_questionnaire())
+    assert q.schema_version == 1
+    assert len(q.questions) == 4
+
+
+def test_validate_pair_accepts_complete_aligned_pair() -> None:
+    q = validate_questionnaire(make_valid_questionnaire())
+    r = Rubric.model_validate(make_valid_rubric())
+    validate_pair(q, r)
+
+
+def test_attempt_accepts_valid_completed_payload() -> None:
+    a = Attempt.model_validate(make_valid_attempt("COMPLETED"))
+    assert a.status == "COMPLETED"
+
+
+def test_evaluation_accepts_valid_payload() -> None:
+    e = Evaluation.model_validate(make_valid_evaluation())
+    assert e.attempt_id == "att-001"
+
+
+# --- AC-CON-01: Recursive extra="forbid" & strict=True Negative-Nesting Suite ---
 
 
 @pytest.mark.parametrize(
@@ -213,6 +266,7 @@ def _set_nested(doc: dict[str, Any], path: tuple[str | int, ...], key: str, valu
         (("questions", 0, "options", 0), "is_correct", True),
         (("questions", 1), "misconception_signatures", ["x"]),
         (("questions", 2), "test_runner", "pytest"),
+        (("questions", 3), "correct_order", ["i1", "i2"]),
         (("questions", 3, "items", 0), "correct_rank", 1),
     ],
 )
@@ -225,21 +279,38 @@ def test_questionnaire_rejects_extra_fields_at_every_nesting_depth(
         Questionnaire.model_validate(raw)
 
 
-def test_rubric_attempt_evaluation_reject_extra_fields_recursively() -> None:
-    r_raw = make_valid_rubric()
-    r_raw["criteria"][0]["attainment_levels"]["EXTRA"] = "nope"
+def test_mapping_associate_targets_rejects_extra_fields() -> None:
+    raw = make_valid_questionnaire()
+    assoc = make_valid_associate_question()
+    assoc["targets"][0]["answer_key"] = "leak"
+    raw["questions"].append(assoc)
     with pytest.raises(ValidationError):
-        Rubric.model_validate(r_raw)
+        Questionnaire.model_validate(raw)
 
-    a_raw = make_valid_attempt()
-    a_raw["responses"][0]["secret_score"] = 100
-    with pytest.raises(ValidationError):
-        Attempt.model_validate(a_raw)
 
-    e_raw = make_valid_evaluation()
-    e_raw["criterion_results"][0]["unexpected"] = True
+@pytest.mark.parametrize(
+    ("model", "factory", "path", "key", "value"),
+    [
+        (Rubric, make_valid_rubric, (), "extra_root", True),
+        (Rubric, make_valid_rubric, ("criteria", 0), "extra_criterion", True),
+        (Rubric, make_valid_rubric, ("criteria", 0, "attainment_levels"), "EXTRA", "nope"),
+        (Attempt, make_valid_attempt, (), "extra_root", True),
+        (Attempt, make_valid_attempt, ("responses", 0), "secret_score", 100),
+        (Evaluation, make_valid_evaluation, (), "extra_root", True),
+        (Evaluation, make_valid_evaluation, ("criterion_results", 0), "unexpected", True),
+    ],
+)
+def test_non_questionnaire_contracts_reject_extra_fields_recursively(
+    model: type[BaseModel],
+    factory: Any,
+    path: tuple[str | int, ...],
+    key: str,
+    value: Any,
+) -> None:
+    raw = factory()
+    _set_nested(raw, path, key, value)
     with pytest.raises(ValidationError):
-        Evaluation.model_validate(e_raw)
+        model.model_validate(raw)
 
 
 @pytest.mark.parametrize(
@@ -260,24 +331,35 @@ def test_questionnaire_enforces_strict_scalar_types(
         Questionnaire.model_validate(raw)
 
 
+@pytest.mark.parametrize("bad_str", ["", "   ", "\n\t"])
+def test_non_empty_str_rejects_empty_and_whitespace_only(bad_str: str) -> None:
+    raw = make_valid_questionnaire()
+    raw["title"] = bad_str
+    with pytest.raises(ValidationError):
+        Questionnaire.model_validate(raw)
+
+
 # --- AC-CON-02: Flat Identity, No assessment_version, Required objectives ---
 
 
-def test_assessment_version_rejected_fail_closed_across_all_contracts() -> None:
-    for model, factory in [
+@pytest.mark.parametrize(
+    ("model", "factory"),
+    [
         (Questionnaire, make_valid_questionnaire),
         (Rubric, make_valid_rubric),
         (Attempt, make_valid_attempt),
         (Evaluation, make_valid_evaluation),
-    ]:
-        raw = factory()
-        raw["assessment_version"] = 1
-        with pytest.raises(ValidationError):
-            model.model_validate(raw)
+    ],
+)
+def test_assessment_version_rejected_fail_closed(model: type[BaseModel], factory: Any) -> None:
+    raw = factory()
+    raw["assessment_version"] = 1
+    with pytest.raises(ValidationError):
+        model.model_validate(raw)
 
 
 @pytest.mark.parametrize("bad_objectives", [None, [], "obj-1"])
-def test_questionnaire_rejects_empty_null_or_non_list_objectives(bad_objectives: Any) -> None:
+def test_questionnaire_rejects_invalid_objectives(bad_objectives: Any) -> None:
     raw = make_valid_questionnaire()
     raw["objectives"] = bad_objectives
     with pytest.raises(ValidationError):
@@ -291,62 +373,190 @@ def test_questionnaire_rejects_missing_objectives() -> None:
         Questionnaire.model_validate(raw)
 
 
-# --- AC-CON-05: Fail-Closed schema_version ---
+# --- AC-CON-05: Fail-Closed schema_version & Non-Mapping JSON ---
 
 
 @pytest.mark.parametrize("bad_version", [0, 2, "1", 1.0, True, None])
-def test_unsupported_schema_version_fails_closed(bad_version: Any) -> None:
+def test_validate_questionnaire_rejects_unsupported_schema_version(bad_version: Any) -> None:
     raw = make_valid_questionnaire()
     raw["schema_version"] = bad_version
     with pytest.raises(UnsupportedSchemaVersionError):
         validate_questionnaire(raw)
 
 
-def test_missing_schema_version_fails_closed() -> None:
+def test_validate_questionnaire_rejects_missing_schema_version() -> None:
     raw = make_valid_questionnaire()
     del raw["schema_version"]
     with pytest.raises(UnsupportedSchemaVersionError):
         validate_questionnaire(raw)
 
 
-# --- Chaining, Timing Policy, Pair Cross-Validation & Audit Fingerprint ---
+@pytest.mark.parametrize("non_mapping", [[], "hello", 123, None])
+def test_validate_questionnaire_rejects_non_mapping_json(non_mapping: Any) -> None:
+    with pytest.raises(ValidationError):
+        validate_questionnaire(non_mapping)
 
 
-def test_chain_length_limit_max_three_questions() -> None:
+# --- Questionnaire Structural Validators & BVA ---
+
+
+def test_questionnaire_accepts_chain_at_max_three_questions() -> None:
     raw = make_valid_questionnaire()
-    raw["questions"][3]["chain_id"] = "chain-http"  # 4th question in same chain
+    q = Questionnaire.model_validate(raw)
+    chained = [item for item in q.questions if item.chain_id == "chain-http"]
+    assert len(chained) == 3
+
+
+def test_questionnaire_rejects_chain_exceeding_three_questions() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][3]["chain_id"] = "chain-http"
     with pytest.raises(ValidationError, match="chain"):
         Questionnaire.model_validate(raw)
 
 
-def test_timing_policy_enforces_timed_vs_untimed_rules() -> None:
+def test_questionnaire_rejects_duplicate_question_ids() -> None:
     raw = make_valid_questionnaire()
-    raw["timing"] = {"mode": "timed", "time_limit_seconds": 0}
+    raw["questions"][1]["id"] = "q1"
+    with pytest.raises(ValidationError, match="unique"):
+        Questionnaire.model_validate(raw)
+
+
+def test_questionnaire_rejects_undeclared_question_objective() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][0]["objectives"] = ["obj-not-declared"]
+    with pytest.raises(ValidationError, match="undeclared objectives"):
+        Questionnaire.model_validate(raw)
+
+
+@pytest.mark.parametrize("bad_limit", [None, -1, 0])
+def test_timing_policy_timed_rejects_non_positive_or_null_limit(bad_limit: int | None) -> None:
+    raw = make_valid_questionnaire()
+    raw["timing"] = {"mode": "timed", "time_limit_seconds": bad_limit}
     with pytest.raises(ValidationError):
         Questionnaire.model_validate(raw)
 
-    raw_untimed_bad = make_valid_questionnaire()
-    raw_untimed_bad["timing"] = {"mode": "untimed", "time_limit_seconds": 60}
-    with pytest.raises(ValidationError):
-        Questionnaire.model_validate(raw_untimed_bad)
 
-    raw_untimed_ok = make_valid_questionnaire()
-    raw_untimed_ok["timing"] = {"mode": "untimed", "time_limit_seconds": None}
-    q = Questionnaire.model_validate(raw_untimed_ok)
+def test_timing_policy_timed_accepts_min_limit_one_second() -> None:
+    raw = make_valid_questionnaire()
+    raw["timing"] = {"mode": "timed", "time_limit_seconds": 1}
+    q = Questionnaire.model_validate(raw)
+    assert q.timing.time_limit_seconds == 1
+
+
+def test_timing_policy_untimed_accepts_null_limit() -> None:
+    raw = make_valid_questionnaire()
+    raw["timing"] = {"mode": "untimed", "time_limit_seconds": None}
+    q = Questionnaire.model_validate(raw)
     assert q.timing.mode == "untimed"
 
 
-def test_validate_pair_rejects_unknown_question_or_objective() -> None:
-    q = Questionnaire.model_validate(make_valid_questionnaire())
-    r_bad_q = make_valid_rubric()
-    r_bad_q["criteria"][0]["question_id"] = "q999"
-    with pytest.raises(ValueError, match="question_id"):
-        validate_pair(q, Rubric.model_validate(r_bad_q))
+def test_timing_policy_untimed_rejects_non_null_limit() -> None:
+    raw = make_valid_questionnaire()
+    raw["timing"] = {"mode": "untimed", "time_limit_seconds": 60}
+    with pytest.raises(ValidationError):
+        Questionnaire.model_validate(raw)
 
-    r_bad_obj = make_valid_rubric()
-    r_bad_obj["criteria"][0]["objective_id"] = "obj-unknown"
+
+def test_select_question_rejects_fewer_than_two_options() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][0]["options"] = [{"id": "a", "label": "Only one"}]
+    with pytest.raises(ValidationError):
+        Questionnaire.model_validate(raw)
+
+
+def test_select_question_rejects_duplicate_option_ids() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][0]["options"][1]["id"] = "a"
+    with pytest.raises(ValidationError, match="unique"):
+        Questionnaire.model_validate(raw)
+
+
+def test_mapping_question_rejects_fewer_than_two_items() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][3]["items"] = [{"id": "i1", "label": "Only one"}]
+    with pytest.raises(ValidationError):
+        Questionnaire.model_validate(raw)
+
+
+def test_mapping_question_rejects_duplicate_item_ids() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][3]["items"][1]["id"] = "i1"
+    with pytest.raises(ValidationError, match="unique"):
+        Questionnaire.model_validate(raw)
+
+
+def test_mapping_question_order_rejects_targets() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"][3]["targets"] = [
+        {"id": "t1", "label": "A"},
+        {"id": "t2", "label": "B"},
+    ]
+    with pytest.raises(ValidationError, match="order"):
+        Questionnaire.model_validate(raw)
+
+
+def test_mapping_question_associate_accepts_two_targets() -> None:
+    raw = make_valid_questionnaire()
+    raw["questions"].append(make_valid_associate_question())
+    q = Questionnaire.model_validate(raw)
+    assert len(q.questions) == 5
+
+
+@pytest.mark.parametrize(
+    "bad_targets",
+    [None, [], [{"id": "t1", "label": "Only one"}]],
+)
+def test_mapping_question_associate_rejects_missing_or_short_targets(bad_targets: Any) -> None:
+    raw = make_valid_questionnaire()
+    assoc = make_valid_associate_question()
+    assoc["targets"] = bad_targets
+    raw["questions"].append(assoc)
+    with pytest.raises(ValidationError):
+        Questionnaire.model_validate(raw)
+
+
+def test_mapping_question_associate_rejects_duplicate_target_ids() -> None:
+    raw = make_valid_questionnaire()
+    assoc = make_valid_associate_question()
+    assoc["targets"][1]["id"] = "t1"
+    raw["questions"].append(assoc)
+    with pytest.raises(ValidationError, match="unique"):
+        Questionnaire.model_validate(raw)
+
+
+# --- Rubric & Pair Cross-Validation (CR-01) ---
+
+
+def test_rubric_rejects_duplicate_criterion_ids() -> None:
+    raw = make_valid_rubric()
+    raw["criteria"][1]["criterion_id"] = "c1"
+    with pytest.raises(ValidationError, match="unique"):
+        Rubric.model_validate(raw)
+
+
+def test_validate_pair_rejects_unknown_question_id() -> None:
+    q = Questionnaire.model_validate(make_valid_questionnaire())
+    r_raw = make_valid_rubric()
+    r_raw["criteria"][0]["question_id"] = "q999"
+    with pytest.raises(ValueError, match="question_id"):
+        validate_pair(q, Rubric.model_validate(r_raw))
+
+
+def test_validate_pair_rejects_objective_not_on_target_question() -> None:
+    q = Questionnaire.model_validate(make_valid_questionnaire())
+    r_raw = make_valid_rubric()
+    # q1 only declares obj-etag; obj-cache-control belongs to q2/q3
+    r_raw["criteria"][0]["objective_id"] = "obj-cache-control"
     with pytest.raises(ValueError, match="objective_id"):
-        validate_pair(q, Rubric.model_validate(r_bad_obj))
+        validate_pair(q, Rubric.model_validate(r_raw))
+
+
+def test_validate_pair_rejects_uncovered_question() -> None:
+    q = Questionnaire.model_validate(make_valid_questionnaire())
+    r_raw = make_valid_rubric()
+    r_raw["criteria"] = [c for c in r_raw["criteria"] if c["question_id"] != "q4"]
+    with pytest.raises(ValueError, match="q4"):
+        validate_pair(q, Rubric.model_validate(r_raw))
 
 
 def test_audit_fingerprint_is_deterministic_across_key_order() -> None:
@@ -360,58 +570,150 @@ def test_audit_fingerprint_is_deterministic_across_key_order() -> None:
     assert fp1 == fp1.lower()
 
 
-# --- AC-TIM-04: Response State Triad & Terminal States ---
+# --- AC-TIM-04, CR-02, CR-03: Attempt Terminal States, Triad & Payload Typing ---
 
 
-def test_completed_attempt_rejects_draft_or_unanswered() -> None:
-    raw_draft = make_valid_attempt("COMPLETED")
-    raw_draft["responses"][1]["response_status"] = "DRAFT"
-    raw_draft["responses"][1]["payload"] = "partial thought"
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [("DRAFT", "partial thought"), ("UNANSWERED", None)],
+)
+def test_completed_attempt_rejects_non_submitted_response(
+    status: str, payload: Any
+) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["responses"][1]["response_status"] = status
+    raw["responses"][1]["payload"] = payload
     with pytest.raises(ValidationError, match="COMPLETED"):
-        Attempt.model_validate(raw_draft)
-
-    raw_unanswered = make_valid_attempt("COMPLETED")
-    raw_unanswered["responses"][1]["response_status"] = "UNANSWERED"
-    raw_unanswered["responses"][1]["payload"] = None
-    with pytest.raises(ValidationError, match="COMPLETED"):
-        Attempt.model_validate(raw_unanswered)
+        Attempt.model_validate(raw)
 
 
 @pytest.mark.parametrize("terminal_status", ["TIMED_OUT", "CLOSED_EARLY"])
-def test_timed_out_and_closed_early_allow_all_submitted_and_mixed_triad(
-    terminal_status: str,
-) -> None:
-    # All SUBMITTED is explicitly allowed (D-1 fix)
-    all_sub = make_valid_attempt(terminal_status)
-    assert Attempt.model_validate(all_sub).status == terminal_status
-
-    # Mixed DRAFT + UNANSWERED is also allowed
-    mixed = make_valid_attempt(terminal_status)
-    mixed["responses"][0]["response_status"] = "DRAFT"
-    mixed["responses"][0]["payload"] = "a"
-    mixed["responses"][1]["response_status"] = "UNANSWERED"
-    mixed["responses"][1]["payload"] = None
-    assert Attempt.model_validate(mixed).status == terminal_status
+def test_non_completed_terminal_status_allows_all_submitted(terminal_status: str) -> None:
+    raw = make_valid_attempt(terminal_status)
+    assert Attempt.model_validate(raw).status == terminal_status
 
 
-def test_response_state_triad_payload_constraints() -> None:
-    bad_unanswered = make_valid_attempt("TIMED_OUT")
-    bad_unanswered["responses"][0]["response_status"] = "UNANSWERED"
-    bad_unanswered["responses"][0]["payload"] = "should-be-null"
+@pytest.mark.parametrize("terminal_status", ["TIMED_OUT", "CLOSED_EARLY"])
+def test_non_completed_terminal_status_allows_mixed_triad(terminal_status: str) -> None:
+    raw = make_valid_attempt(terminal_status)
+    raw["responses"][0]["response_status"] = "DRAFT"
+    raw["responses"][0]["payload"] = ["a", "b"]
+    raw["responses"][1]["response_status"] = "UNANSWERED"
+    raw["responses"][1]["payload"] = None
+    assert Attempt.model_validate(raw).status == terminal_status
+
+
+def test_attempt_rejects_duplicate_question_id_responses() -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["responses"][1]["question_id"] = "q1"
+    with pytest.raises(ValidationError, match="unique"):
+        Attempt.model_validate(raw)
+
+
+def test_attempt_rejects_timed_out_without_time_limit() -> None:
+    raw = make_valid_attempt("TIMED_OUT")
+    raw["time_limit_ns"] = None
+    with pytest.raises(ValidationError, match="time_limit_ns"):
+        Attempt.model_validate(raw)
+
+
+def test_attempt_response_unanswered_rejects_non_null_payload() -> None:
+    raw = make_valid_attempt("TIMED_OUT")
+    raw["responses"][0]["response_status"] = "UNANSWERED"
+    raw["responses"][0]["payload"] = "should-be-null"
     with pytest.raises(ValidationError, match="UNANSWERED"):
-        Attempt.model_validate(bad_unanswered)
-
-    bad_draft = make_valid_attempt("TIMED_OUT")
-    bad_draft["responses"][0]["response_status"] = "DRAFT"
-    bad_draft["responses"][0]["payload"] = None
-    with pytest.raises(ValidationError, match="DRAFT"):
-        Attempt.model_validate(bad_draft)
+        Attempt.model_validate(raw)
 
 
-# --- AC-CON-07: Evaluation Evidence-First & Canonical Equality Helper ---
+@pytest.mark.parametrize("status", ["SUBMITTED", "DRAFT"])
+def test_attempt_response_non_unanswered_rejects_null_payload(status: str) -> None:
+    raw = make_valid_attempt("TIMED_OUT")
+    raw["responses"][0]["response_status"] = status
+    raw["responses"][0]["payload"] = None
+    with pytest.raises(ValidationError, match=status):
+        Attempt.model_validate(raw)
 
 
-def test_evaluation_unanswered_enforces_no_evidence_and_no_misconception() -> None:
+@pytest.mark.parametrize(
+    "valid_payload",
+    ["a", "", ["i1", "i2"], {"i1": "t1", "i2": "t2"}],
+)
+def test_attempt_response_accepts_typed_primitive_payloads(valid_payload: Any) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["responses"][0]["payload"] = valid_payload
+    assert Attempt.model_validate(raw).responses[0].payload == valid_payload
+
+
+@pytest.mark.parametrize(
+    "invalid_payload",
+    [float("nan"), 42, True, {"nested": {"bad": 1}}, [1, 2], object()],
+)
+def test_attempt_response_rejects_untyped_or_non_json_payloads(invalid_payload: Any) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["responses"][0]["payload"] = invalid_payload
+    with pytest.raises(ValidationError):
+        Attempt.model_validate(raw)
+
+
+@pytest.mark.parametrize("field", ["accumulated_active_ns", "wall_clock_duration_ns"])
+def test_attempt_duration_fields_accept_zero_and_reject_negative(field: str) -> None:
+    ok = make_valid_attempt("COMPLETED")
+    ok[field] = 0
+    assert getattr(Attempt.model_validate(ok), field) == 0
+
+    bad = make_valid_attempt("COMPLETED")
+    bad[field] = -1
+    with pytest.raises(ValidationError):
+        Attempt.model_validate(bad)
+
+
+@pytest.mark.parametrize("bad_limit_ns", [-1, 0])
+def test_attempt_time_limit_ns_rejects_non_positive(bad_limit_ns: int) -> None:
+    raw = make_valid_attempt("COMPLETED")
+    raw["time_limit_ns"] = bad_limit_ns
+    with pytest.raises(ValidationError):
+        Attempt.model_validate(raw)
+
+
+def test_attempt_time_limit_ns_accepts_min_one_and_null_when_not_timed_out() -> None:
+    ok_one = make_valid_attempt("COMPLETED")
+    ok_one["time_limit_ns"] = 1
+    assert Attempt.model_validate(ok_one).time_limit_ns == 1
+
+    ok_none = make_valid_attempt("COMPLETED")
+    ok_none["time_limit_ns"] = None
+    assert Attempt.model_validate(ok_none).time_limit_ns is None
+
+
+# --- AC-CON-07, CR-04, CR-09, CR-10: Evaluation Evidence-First & Canonical Equality ---
+
+
+def test_evaluation_rejects_duplicate_criterion_ids() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1]["criterion_id"] = "c1"
+    with pytest.raises(ValidationError, match="unique"):
+        Evaluation.model_validate(raw)
+
+
+def test_criterion_evaluation_unanswered_accepts_no_evidence_without_misconception() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1] = {
+        "criterion_id": "c2",
+        "question_id": "q2",
+        "objective_id": "obj-cache-control",
+        "response_status": "UNANSWERED",
+        "attainment": "NO_EVIDENCE",
+        "draft_provenance_disclosed": False,
+        "failure_mode": None,
+        "misconception_hypothesis": None,
+        "confidence": None,
+        "debrief_probes": [],
+    }
+    e = Evaluation.model_validate(raw)
+    assert e.criterion_results[1].attainment == "NO_EVIDENCE"
+
+
+def test_criterion_evaluation_unanswered_rejects_non_no_evidence_attainment() -> None:
     raw = make_valid_evaluation()
     raw["criterion_results"][1] = {
         "criterion_id": "c2",
@@ -420,16 +722,110 @@ def test_evaluation_unanswered_enforces_no_evidence_and_no_misconception() -> No
         "response_status": "UNANSWERED",
         "attainment": "INSUFFICIENT",
         "draft_provenance_disclosed": False,
-        "failure_mode": "OMISSION",
-        "misconception_hypothesis": "Does not know caching",
-        "confidence": 0.5,
+        "failure_mode": None,
+        "misconception_hypothesis": None,
+        "confidence": None,
         "debrief_probes": [],
     }
-    with pytest.raises(ValidationError, match="UNANSWERED"):
+    with pytest.raises(ValidationError, match="NO_EVIDENCE"):
         Evaluation.model_validate(raw)
 
 
-def test_canonical_evaluation_equality_normalizes_criterion_order_and_detects_conflicts() -> None:
+def test_criterion_evaluation_unanswered_rejects_misconception_hypothesis() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1] = {
+        "criterion_id": "c2",
+        "question_id": "q2",
+        "objective_id": "obj-cache-control",
+        "response_status": "UNANSWERED",
+        "attainment": "NO_EVIDENCE",
+        "draft_provenance_disclosed": False,
+        "failure_mode": None,
+        "misconception_hypothesis": "Does not know caching",
+        "confidence": None,
+        "debrief_probes": [],
+    }
+    with pytest.raises(ValidationError, match="misconception_hypothesis"):
+        Evaluation.model_validate(raw)
+
+
+def test_criterion_evaluation_unanswered_rejects_failure_mode() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1] = {
+        "criterion_id": "c2",
+        "question_id": "q2",
+        "objective_id": "obj-cache-control",
+        "response_status": "UNANSWERED",
+        "attainment": "NO_EVIDENCE",
+        "draft_provenance_disclosed": False,
+        "failure_mode": "CONCEPTUAL",
+        "misconception_hypothesis": None,
+        "confidence": None,
+        "debrief_probes": [],
+    }
+    with pytest.raises(ValidationError, match="failure_mode"):
+        Evaluation.model_validate(raw)
+
+
+def test_criterion_evaluation_unanswered_rejects_draft_provenance_true() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1] = {
+        "criterion_id": "c2",
+        "question_id": "q2",
+        "objective_id": "obj-cache-control",
+        "response_status": "UNANSWERED",
+        "attainment": "NO_EVIDENCE",
+        "draft_provenance_disclosed": True,
+        "failure_mode": None,
+        "misconception_hypothesis": None,
+        "confidence": None,
+        "debrief_probes": [],
+    }
+    with pytest.raises(ValidationError, match="draft_provenance_disclosed"):
+        Evaluation.model_validate(raw)
+
+
+def test_criterion_evaluation_draft_rejects_undisclosed_provenance() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][1]["draft_provenance_disclosed"] = False
+    with pytest.raises(ValidationError, match="DRAFT"):
+        Evaluation.model_validate(raw)
+
+
+def test_criterion_evaluation_submitted_rejects_draft_provenance_true() -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][0]["draft_provenance_disclosed"] = True
+    with pytest.raises(ValidationError, match="draft_provenance_disclosed"):
+        Evaluation.model_validate(raw)
+
+
+@pytest.mark.parametrize("status", ["SUBMITTED", "DRAFT"])
+def test_criterion_evaluation_non_unanswered_rejects_no_evidence(status: str) -> None:
+    raw = make_valid_evaluation()
+    idx = 0 if status == "SUBMITTED" else 1
+    raw["criterion_results"][idx]["attainment"] = "NO_EVIDENCE"
+    with pytest.raises(ValidationError, match="NO_EVIDENCE"):
+        Evaluation.model_validate(raw)
+
+
+@pytest.mark.parametrize("valid_confidence", [0.0, 1.0, None])
+def test_criterion_evaluation_confidence_accepts_bounds_and_null(
+    valid_confidence: float | None,
+) -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][0]["confidence"] = valid_confidence
+    assert Evaluation.model_validate(raw).criterion_results[0].confidence == valid_confidence
+
+
+@pytest.mark.parametrize("invalid_confidence", [-0.01, 1.01])
+def test_criterion_evaluation_confidence_rejects_out_of_bounds(invalid_confidence: float) -> None:
+    raw = make_valid_evaluation()
+    raw["criterion_results"][0]["confidence"] = invalid_confidence
+    with pytest.raises(ValidationError):
+        Evaluation.model_validate(raw)
+
+
+def test_canonical_evaluation_equality_normalizes_criterion_order() -> None:
     raw_a = make_valid_evaluation()
     raw_b = copy.deepcopy(raw_a)
     raw_b["criterion_results"] = list(reversed(raw_b["criterion_results"]))
@@ -441,13 +837,19 @@ def test_canonical_evaluation_equality_normalizes_criterion_order_and_detects_co
     assert canonical_evaluation_digest(eval_a) == canonical_evaluation_digest(eval_b)
     assert len(canonical_evaluation_digest(eval_a)) == 64
 
+
+def test_canonical_evaluation_equality_detects_conflicting_payload() -> None:
+    raw_a = make_valid_evaluation()
     raw_conflict = copy.deepcopy(raw_a)
     raw_conflict["criterion_results"][1]["attainment"] = "INSUFFICIENT"
+
+    eval_a = Evaluation.model_validate(raw_a)
     eval_conflict = Evaluation.model_validate(raw_conflict)
+
     assert not evaluations_equal(eval_a, eval_conflict)
 
 
-# --- JSON Schema Export & Closed-Object Parity ---
+# --- JSON Schema Export, Closed-Object Parity & Nested Runtime Validation (CR-12, CR-14) ---
 
 
 def _assert_all_objects_forbid_additional_properties(node: Any, path: str = "$") -> None:
@@ -465,37 +867,49 @@ def _assert_all_objects_forbid_additional_properties(node: Any, path: str = "$")
             _assert_all_objects_forbid_additional_properties(item, f"{path}[{idx}]")
 
 
-def test_committed_json_schemas_match_exported_models(tmp_path: Path) -> None:
+def test_committed_json_schemas_match_exported_models_exact_set(tmp_path: Path) -> None:
     exported = export_json_schemas(tmp_path)
     repo_schemas = Path(__file__).resolve().parent.parent / "schemas"
+    assert {p.name for p in repo_schemas.glob("*.schema.json")} == {p.name for p in exported}
     for path in exported:
         committed = repo_schemas / path.name
-        assert committed.exists(), f"Missing committed schema: {committed}"
         assert committed.read_text(encoding="utf-8") == path.read_text(encoding="utf-8")
 
 
-def test_export_json_schemas_and_closed_object_parity(tmp_path: Path) -> None:
+def test_exported_json_schemas_declare_additional_properties_false_recursively(
+    tmp_path: Path,
+) -> None:
     written = export_json_schemas(tmp_path)
-    expected_names = {
-        "questionnaire.schema.json",
-        "rubric.schema.json",
-        "attempt.schema.json",
-        "evaluation.schema.json",
-    }
-    assert {p.name for p in written} == expected_names
-
-    samples = {
-        "questionnaire.schema.json": make_valid_questionnaire(),
-        "rubric.schema.json": make_valid_rubric(),
-        "attempt.schema.json": make_valid_attempt(),
-        "evaluation.schema.json": make_valid_evaluation(),
-    }
-    for filename, payload in samples.items():
-        schema = json.loads((tmp_path / filename).read_text(encoding="utf-8"))
+    for path in written:
+        schema = json.loads(path.read_text(encoding="utf-8"))
         _assert_all_objects_forbid_additional_properties(schema)
-        jsonschema.validate(instance=payload, schema=schema)
 
-        bad_payload = copy.deepcopy(payload)
-        bad_payload["undeclared_extra"] = "fail"
-        with pytest.raises(jsonschema.ValidationError):
-            jsonschema.validate(instance=bad_payload, schema=schema)
+
+@pytest.mark.parametrize(
+    ("filename", "factory", "nested_path"),
+    [
+        ("questionnaire.schema.json", make_valid_questionnaire, ()),
+        ("questionnaire.schema.json", make_valid_questionnaire, ("timing",)),
+        ("questionnaire.schema.json", make_valid_questionnaire, ("questions", 0, "options", 0)),
+        ("questionnaire.schema.json", make_valid_questionnaire, ("questions", 3, "items", 0)),
+        ("rubric.schema.json", make_valid_rubric, ("criteria", 0)),
+        ("rubric.schema.json", make_valid_rubric, ("criteria", 0, "attainment_levels")),
+        ("attempt.schema.json", make_valid_attempt, ("responses", 0)),
+        ("evaluation.schema.json", make_valid_evaluation, ("criterion_results", 0)),
+    ],
+)
+def test_exported_json_schemas_reject_nested_extra_properties_at_runtime(
+    tmp_path: Path,
+    filename: str,
+    factory: Any,
+    nested_path: tuple[str | int, ...],
+) -> None:
+    export_json_schemas(tmp_path)
+    schema = json.loads((tmp_path / filename).read_text(encoding="utf-8"))
+    valid_payload = factory()
+    jsonschema.validate(instance=valid_payload, schema=schema)
+
+    bad_payload = copy.deepcopy(valid_payload)
+    _set_nested(bad_payload, nested_path, "undeclared_extra", "fail")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(instance=bad_payload, schema=schema)
