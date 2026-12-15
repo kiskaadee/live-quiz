@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from live_quiz.store.admin import (
+    migrate_db,
+    provision_db,
+)
 from live_quiz.store.backup import (
     BackupVerificationError,
     backup_db,
@@ -34,6 +38,8 @@ __all__ = [
     "backup_db_async",
     "configure_connection",
     "inspect_db_health",
+    "migrate_db",
     "open_verified_connection",
+    "provision_db",
     "reconcile_startup_attempts",
 ]
