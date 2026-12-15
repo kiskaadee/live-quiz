@@ -1,0 +1,252 @@
+{
+  "$defs": {
+    "ActiveAttemptSummary": {
+      "additionalProperties": false,
+      "description": "Summary of the single daemon-wide ACTIVE quiz attempt.",
+      "properties": {
+        "accumulated_active_ns": {
+          "minimum": 0,
+          "title": "Accumulated Active Ns",
+          "type": "integer"
+        },
+        "assessment_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Assessment Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "time_limit_ns": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Limit Ns"
+        },
+        "workspace_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "assessment_id",
+        "workspace_id",
+        "accumulated_active_ns"
+      ],
+      "title": "ActiveAttemptSummary",
+      "type": "object"
+    },
+    "InteractionSummary": {
+      "additionalProperties": false,
+      "description": "Summary of a 1:1 post-attempt interaction returned by learningctl status.",
+      "properties": {
+        "abandoned_at": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Abandoned At"
+        },
+        "assessment_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Assessment Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "deferred_at": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deferred At"
+        },
+        "disposition": {
+          "enum": [
+            "OPEN",
+            "CONSOLIDATED",
+            "ABANDONED"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "sub_phase": {
+          "anyOf": [
+            {
+              "enum": [
+                "awaiting_evaluation",
+                "awaiting_debrief"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sub Phase"
+        },
+        "workspace_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "assessment_id",
+        "workspace_id",
+        "disposition"
+      ],
+      "title": "InteractionSummary",
+      "type": "object"
+    },
+    "PausedAttemptSummary": {
+      "additionalProperties": false,
+      "description": "Summary of a PAUSED quiz attempt awaiting resumption or early close.",
+      "properties": {
+        "accumulated_active_ns": {
+          "minimum": 0,
+          "title": "Accumulated Active Ns",
+          "type": "integer"
+        },
+        "assessment_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Assessment Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "time_limit_ns": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Limit Ns"
+        },
+        "workspace_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "assessment_id",
+        "workspace_id",
+        "accumulated_active_ns"
+      ],
+      "title": "PausedAttemptSummary",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Read-only status snapshot returned by learningctl status [--all] [--include-abandoned].",
+  "properties": {
+    "active_attempt": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActiveAttemptSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "include_abandoned": {
+      "title": "Include Abandoned",
+      "type": "boolean"
+    },
+    "interactions": {
+      "items": {
+        "$ref": "#/$defs/InteractionSummary"
+      },
+      "title": "Interactions",
+      "type": "array"
+    },
+    "paused_attempts": {
+      "items": {
+        "$ref": "#/$defs/PausedAttemptSummary"
+      },
+      "title": "Paused Attempts",
+      "type": "array"
+    },
+    "scope": {
+      "enum": [
+        "workspace",
+        "all"
+      ],
+      "title": "Scope",
+      "type": "string"
+    },
+    "workspace_id": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workspace Id"
+    }
+  },
+  "required": [
+    "scope",
+    "include_abandoned",
+    "paused_attempts",
+    "interactions"
+  ],
+  "title": "StatusPayload",
+  "type": "object"
+}

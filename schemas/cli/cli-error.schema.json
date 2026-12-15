@@ -1,0 +1,50 @@
+{
+  "additionalProperties": false,
+  "description": "Structured error object returned by learningctl --json on failure.",
+  "properties": {
+    "code": {
+      "enum": [
+        "NOT_PROVISIONED",
+        "MISSING_OR_LOCKED",
+        "CORRUPT",
+        "MIGRATION_REQUIRED",
+        "UNSUPPORTED_SCHEMA",
+        "UNREGISTERED_WORKSPACE_MARKER",
+        "UNSUPPORTED_SCHEMA_VERSION",
+        "VALIDATION_ERROR",
+        "ACTIVE_SESSION_EXISTS",
+        "RUBRIC_ACCESS_BLOCKED",
+        "CONFLICT_EVALUATION_MISMATCH",
+        "ALREADY_CONSOLIDATED",
+        "NOT_FOUND"
+      ],
+      "title": "Code",
+      "type": "string"
+    },
+    "details": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Details"
+    },
+    "message": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Message",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "title": "CliError",
+  "type": "object"
+}

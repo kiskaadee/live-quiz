@@ -1,0 +1,40 @@
+{
+  "additionalProperties": false,
+  "description": "Idempotent consolidation response returned by learningctl interaction consolidate.",
+  "properties": {
+    "assessment_id": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Assessment Id",
+      "type": "string"
+    },
+    "attempt_id": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Attempt Id",
+      "type": "string"
+    },
+    "consolidated_at": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Consolidated At",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "CONSOLIDATED",
+        "ALREADY_CONSOLIDATED"
+      ],
+      "title": "Status",
+      "type": "string"
+    }
+  },
+  "required": [
+    "attempt_id",
+    "assessment_id",
+    "status",
+    "consolidated_at"
+  ],
+  "title": "ConsolidationResult",
+  "type": "object"
+}
