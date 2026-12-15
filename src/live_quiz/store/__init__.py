@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from live_quiz.store.backup import (
+    BackupVerificationError,
+    backup_db,
+    backup_db_async,
+)
 from live_quiz.store.health import (
     DbErrorCode,
     DbHealthError,
@@ -18,12 +23,15 @@ from live_quiz.store.schema import (
 )
 
 __all__ = [
+    "BackupVerificationError",
     "CURRENT_SCHEMA_VERSION",
     "DbErrorCode",
     "DbHealthError",
     "DbHealthStatus",
     "SCHEMA_V1_STATEMENTS",
     "apply_migrations",
+    "backup_db",
+    "backup_db_async",
     "configure_connection",
     "inspect_db_health",
     "open_verified_connection",
