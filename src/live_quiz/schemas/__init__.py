@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 contract schemas and JSON Schema exporter (DEF-01)."""
+"""Strict Pydantic v2 contract schemas and JSON Schema exporters (DEF-01 & DEF-04)."""
 
 from live_quiz.schemas.base import (
     SUPPORTED_SCHEMA_VERSION,
@@ -10,16 +10,21 @@ from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
     ActiveAttemptSummary,
     CliError,
+    CliErrorCode,
     CliErrorEnvelope,
     CliSuccessEnvelope,
     ConsolidationResult,
     DebriefCheckpoint,
+    InteractionDetail,
     InteractionSummary,
+    ObservationBatch,
+    ObservationInput,
     PausedAttemptSummary,
     StatusPayload,
     WorkspaceMarker,
     exit_code_for_error,
     export_cli_json_schemas,
+    validate_workspace_marker,
 )
 from live_quiz.schemas.contracts import (
     AttainmentLevels,
@@ -44,7 +49,7 @@ from live_quiz.schemas.contracts import (
     validate_pair,
     validate_questionnaire,
 )
-from live_quiz.schemas.export import SCHEMA_MODELS, export_json_schemas
+from live_quiz.schemas.export import SCHEMA_MODELS, export_json_schemas, write_json_schemas
 
 __all__ = [
     "CLI_SCHEMA_MODELS",
@@ -52,10 +57,11 @@ __all__ = [
     "SCHEMA_MODELS",
     "SUPPORTED_SCHEMA_VERSION",
     "ActiveAttemptSummary",
+    "AttainmentLevels",
     "Attempt",
     "AttemptResponse",
-    "AttainmentLevels",
     "CliError",
+    "CliErrorCode",
     "CliErrorEnvelope",
     "CliSuccessEnvelope",
     "CodeQuestion",
@@ -63,9 +69,12 @@ __all__ = [
     "CriterionEvaluation",
     "DebriefCheckpoint",
     "Evaluation",
+    "InteractionDetail",
     "InteractionSummary",
     "MappingItem",
     "MappingQuestion",
+    "ObservationBatch",
+    "ObservationInput",
     "PausedAttemptSummary",
     "Question",
     "Questionnaire",
@@ -87,4 +96,6 @@ __all__ = [
     "export_json_schemas",
     "validate_pair",
     "validate_questionnaire",
+    "validate_workspace_marker",
+    "write_json_schemas",
 ]

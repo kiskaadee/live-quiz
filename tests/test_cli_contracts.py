@@ -1,4 +1,4 @@
-"""TDD test suite for DEF-04 learningctl CLI JSON contracts and .learning-workspace."""
+"""Hardened TDD suite for DEF-04 learningctl CLI JSON contracts and .learning-workspace."""
 
 from __future__ import annotations
 
@@ -11,17 +11,23 @@ import jsonschema
 import pytest
 from pydantic import ValidationError
 
-from live_quiz.schemas.cli_contracts import (
-    CLI_SCHEMA_VERSION,
+from live_quiz.schemas import (
+    ActiveAttemptSummary,
     CliError,
+    CliErrorCode,
     CliErrorEnvelope,
     CliSuccessEnvelope,
     ConsolidationResult,
     DebriefCheckpoint,
+    InteractionDetail,
+    ObservationBatch,
+    PausedAttemptSummary,
     StatusPayload,
+    UnsupportedSchemaVersionError,
     WorkspaceMarker,
     exit_code_for_error,
     export_cli_json_schemas,
+    validate_workspace_marker,
 )
 
 
@@ -110,17 +116,79 @@ def make_valid_cli_error(code: str = "NOT_PROVISIONED") -> dict[str, Any]:
     }
 
 
-# --- WorkspaceMarker (.learning-workspace) ---
+def make_valid_cli_error_envelope(code: str = "NOT_PROVISIONED") -> dict[str, Any]:
+    return {
+        "cli_schema_version": 1,
+        "ok": False,
+        "command": "status",
+        "error": make_valid_cli_error(code),
+    }
+
+
+def make_valid_interaction_detail() -> dict[str, Any]:
+    return {
+        "interaction": {
+            "attempt_id": "att-097",
+            "assessment_id": "asmt-007",
+            "workspace_id": "ws-01j9x2",
+            "disposition": "OPEN",
+            "sub_phase": "awaiting_debrief",
+            "deferred_at": None,
+            "abandoned_at": None,
+        },
+        "checkpoint": make_valid_debrief_checkpoint(),
+        "evaluation": {
+            "attempt_id": "att-097",
+            "assessment_id": "asmt-007",
+            "schema_version": 1,
+            "criterion_results": [
+                {
+                    "criterion_id": "c1",
+                    "question_id": "q1",
+                    "objective_id": "obj-etag",
+                    "response_status": "SUBMITTED",
+                    "attainment": "COMPLETE",
+                    "draft_provenance_disclosed": False,
+                    "failure_mode": None,
+                    "misconception_hypothesis": None,
+                    "confidence": 0.9,
+                    "debrief_probes": [],
+                }
+            ],
+        },
+    }
+
+
+def make_valid_observation_batch() -> dict[str, Any]:
+    return {
+        "observations": [
+            {
+                "objective_id": "obj-etag",
+                "kind": "PRACTICED",
+                "note": "Explained 304 validation clearly during debrief.",
+            }
+        ]
+    }
+
+
+def _set_nested(doc: dict[str, Any], path: tuple[str | int, ...], key: str, value: Any) -> None:
+    target: Any = doc
+    for segment in path:
+        target = target[segment]
+    target[key] = value
+
+
+# --- WorkspaceMarker & validate_workspace_marker (CR-07, CR-08, CR-12) ---
 
 
 def test_workspace_marker_accepts_valid_payload() -> None:
-    marker = WorkspaceMarker.model_validate(make_valid_workspace_marker())
+    marker = validate_workspace_marker(make_valid_workspace_marker())
     assert marker.schema_version == 1
     assert marker.workspace_id == "ws-01j9x2"
 
 
 def test_workspace_marker_accepts_minimal_required_fields() -> None:
-    marker = WorkspaceMarker.model_validate({"schema_version": 1, "workspace_id": "ws-min"})
+    marker = validate_workspace_marker({"schema_version": 1, "workspace_id": "ws-min"})
     assert marker.name is None
     assert marker.created_at is None
 
@@ -140,49 +208,187 @@ def test_workspace_marker_rejects_blank_workspace_id(bad_id: str) -> None:
         WorkspaceMarker.model_validate(raw)
 
 
-# --- CLI Envelopes & Error Taxonomy ---
+@pytest.mark.parametrize("bad_version", [0, 2, "1", True, None])
+def test_validate_workspace_marker_rejects_unsupported_schema_version(bad_version: Any) -> None:
+    raw = make_valid_workspace_marker()
+    raw["schema_version"] = bad_version
+    with pytest.raises(UnsupportedSchemaVersionError):
+        validate_workspace_marker(raw)
 
 
-def test_cli_success_envelope_carries_global_schema_version() -> None:
-    env = CliSuccessEnvelope(command="status", data={"scope": "all"})
+@pytest.mark.parametrize("non_mapping", [[], "ws-1", 42, None])
+def test_validate_workspace_marker_rejects_non_mapping_input(non_mapping: Any) -> None:
+    with pytest.raises(ValidationError):
+        validate_workspace_marker(non_mapping)
+
+
+@pytest.mark.parametrize("bad_ts", ["not-a-timestamp", "2026-12-14", "2026-99-99T99:99:99Z"])
+def test_workspace_marker_rejects_invalid_iso_utc_timestamp(bad_ts: str) -> None:
+    raw = make_valid_workspace_marker()
+    raw["created_at"] = bad_ts
+    with pytest.raises(ValidationError):
+        WorkspaceMarker.model_validate(raw)
+
+
+# --- CLI Envelopes, Error Taxonomy & Exit Codes (CR-02, CR-03, CR-04, CR-12, CR-14, CR-15) ---
+
+
+def test_cli_success_envelope_accepts_explicit_wire_fields() -> None:
+    env = CliSuccessEnvelope.model_validate(
+        {"cli_schema_version": 1, "ok": True, "command": "status", "data": {"scope": "all"}}
+    )
     assert env.cli_schema_version == 1
-    assert CLI_SCHEMA_VERSION == 1
     assert env.ok is True
 
 
-def test_cli_error_envelope_carries_global_schema_version() -> None:
-    err = CliError.model_validate(make_valid_cli_error("MIGRATION_REQUIRED"))
-    env = CliErrorEnvelope(command="status", error=err)
+def test_cli_success_envelope_rejects_missing_cli_schema_version() -> None:
+    with pytest.raises(ValidationError):
+        CliSuccessEnvelope.model_validate({"ok": True, "command": "status", "data": {}})
+
+
+def test_cli_success_envelope_rejects_missing_ok_flag() -> None:
+    with pytest.raises(ValidationError):
+        CliSuccessEnvelope.model_validate(
+            {"cli_schema_version": 1, "command": "status", "data": {}}
+        )
+
+
+def test_cli_success_envelope_rejects_inverted_ok_flag() -> None:
+    with pytest.raises(ValidationError):
+        CliSuccessEnvelope.model_validate(
+            {"cli_schema_version": 1, "ok": False, "command": "status", "data": {}}
+        )
+
+
+def test_cli_success_envelope_rejects_extra_fields() -> None:
+    with pytest.raises(ValidationError):
+        CliSuccessEnvelope.model_validate(
+            {"cli_schema_version": 1, "ok": True, "command": "status", "data": {}, "extra": 1}
+        )
+
+
+def test_cli_error_envelope_accepts_explicit_wire_fields() -> None:
+    env = CliErrorEnvelope.model_validate(make_valid_cli_error_envelope("MIGRATION_REQUIRED"))
     assert env.cli_schema_version == 1
     assert env.ok is False
     assert env.error.code == "MIGRATION_REQUIRED"
 
 
+def test_cli_error_envelope_rejects_missing_cli_schema_version() -> None:
+    raw = make_valid_cli_error_envelope()
+    del raw["cli_schema_version"]
+    with pytest.raises(ValidationError):
+        CliErrorEnvelope.model_validate(raw)
+
+
+def test_cli_error_envelope_rejects_inverted_ok_flag() -> None:
+    raw = make_valid_cli_error_envelope()
+    raw["ok"] = True
+    with pytest.raises(ValidationError):
+        CliErrorEnvelope.model_validate(raw)
+
+
+def test_cli_error_rejects_unknown_error_code() -> None:
+    with pytest.raises(ValidationError):
+        CliError.model_validate(make_valid_cli_error("ALREADY_CONSOLIDATED"))
+
+
+def test_cli_error_rejects_blank_message() -> None:
+    raw = make_valid_cli_error()
+    raw["message"] = "   "
+    with pytest.raises(ValidationError):
+        CliError.model_validate(raw)
+
+
 @pytest.mark.parametrize(
-    "code",
+    ("code", "expected_rc"),
     [
-        "NOT_PROVISIONED",
-        "MISSING_OR_LOCKED",
-        "CORRUPT",
-        "MIGRATION_REQUIRED",
-        "UNSUPPORTED_SCHEMA",
-        "UNREGISTERED_WORKSPACE_MARKER",
-        "UNSUPPORTED_SCHEMA_VERSION",
-        "VALIDATION_ERROR",
-        "ACTIVE_SESSION_EXISTS",
-        "RUBRIC_ACCESS_BLOCKED",
-        "CONFLICT_EVALUATION_MISMATCH",
-        "ALREADY_CONSOLIDATED",
-        "NOT_FOUND",
+        ("VALIDATION_ERROR", 2),
+        ("UNSUPPORTED_SCHEMA_VERSION", 3),
+        ("UNREGISTERED_WORKSPACE_MARKER", 4),
+        ("NOT_FOUND", 5),
+        ("ACTIVE_SESSION_EXISTS", 6),
+        ("RUBRIC_ACCESS_BLOCKED", 7),
+        ("CONFLICT_EVALUATION_MISMATCH", 8),
+        ("WORKSPACE_NOT_FOUND", 9),
+        ("NOT_PROVISIONED", 10),
+        ("MISSING_OR_LOCKED", 11),
+        ("CORRUPT", 12),
+        ("MIGRATION_REQUIRED", 13),
+        ("UNSUPPORTED_SCHEMA", 14),
+        ("INVALID_STATE_TRANSITION", 15),
     ],
 )
-def test_exit_code_for_error_returns_nonzero_int(code: str) -> None:
-    err = CliError.model_validate(make_valid_cli_error(code))
-    rc = exit_code_for_error(err.code)
-    assert rc > 0
+def test_exit_code_for_error_matches_documented_table(
+    code: CliErrorCode, expected_rc: int
+) -> None:
+    rc = exit_code_for_error(code)
+    assert type(rc) is int
+    assert rc == expected_rc
 
 
-# --- StatusPayload (AC-SVC-07, AC-PER-02, AC-PER-03) ---
+# --- Attempt Summary BVA (CR-08, CR-11) ---
+
+
+@pytest.mark.parametrize("model", [ActiveAttemptSummary, PausedAttemptSummary])
+def test_attempt_summary_accepts_zero_active_time_and_min_limit(model: Any) -> None:
+    summary = model.model_validate(
+        {
+            "attempt_id": "att-1",
+            "assessment_id": "asmt-1",
+            "workspace_id": "ws-1",
+            "accumulated_active_ns": 0,
+            "time_limit_ns": 1,
+        }
+    )
+    assert summary.accumulated_active_ns == 0
+    assert summary.time_limit_ns == 1
+
+
+@pytest.mark.parametrize("model", [ActiveAttemptSummary, PausedAttemptSummary])
+def test_attempt_summary_rejects_negative_active_time(model: Any) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(
+            {
+                "attempt_id": "att-1",
+                "assessment_id": "asmt-1",
+                "workspace_id": "ws-1",
+                "accumulated_active_ns": -1,
+                "time_limit_ns": None,
+            }
+        )
+
+
+@pytest.mark.parametrize("model", [ActiveAttemptSummary, PausedAttemptSummary])
+@pytest.mark.parametrize("bad_limit", [-1, 0])
+def test_attempt_summary_rejects_non_positive_time_limit(model: Any, bad_limit: int) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(
+            {
+                "attempt_id": "att-1",
+                "assessment_id": "asmt-1",
+                "workspace_id": "ws-1",
+                "accumulated_active_ns": 0,
+                "time_limit_ns": bad_limit,
+            }
+        )
+
+
+@pytest.mark.parametrize("model", [ActiveAttemptSummary, PausedAttemptSummary])
+def test_attempt_summary_rejects_expired_accumulated_time(model: Any) -> None:
+    with pytest.raises(ValidationError, match="time_limit_ns"):
+        model.model_validate(
+            {
+                "attempt_id": "att-1",
+                "assessment_id": "asmt-1",
+                "workspace_id": "ws-1",
+                "accumulated_active_ns": 100,
+                "time_limit_ns": 100,
+            }
+        )
+
+
+# --- StatusPayload & InteractionSummary (CR-06, CR-10) ---
 
 
 def test_status_payload_accepts_workspace_scope() -> None:
@@ -201,6 +407,33 @@ def test_status_payload_accepts_all_scope_outside_workspace() -> None:
 def test_status_payload_rejects_workspace_scope_without_workspace_id() -> None:
     raw = make_valid_status_payload(scope="workspace", workspace_id=None)
     with pytest.raises(ValidationError, match="workspace_id"):
+        StatusPayload.model_validate(raw)
+
+
+def test_status_payload_rejects_all_scope_with_workspace_id() -> None:
+    raw = make_valid_status_payload(scope="all", workspace_id="ws-01j9x2")
+    with pytest.raises(ValidationError, match="workspace_id"):
+        StatusPayload.model_validate(raw)
+
+
+def test_status_payload_rejects_cross_workspace_paused_attempt_in_workspace_scope() -> None:
+    raw = make_valid_status_payload(scope="workspace", workspace_id="ws-01j9x2")
+    raw["paused_attempts"][0]["workspace_id"] = "ws-other"
+    with pytest.raises(ValidationError, match="workspace_id"):
+        StatusPayload.model_validate(raw)
+
+
+def test_status_payload_rejects_cross_workspace_interaction_in_workspace_scope() -> None:
+    raw = make_valid_status_payload(scope="workspace", workspace_id="ws-01j9x2")
+    raw["interactions"][0]["workspace_id"] = "ws-other"
+    with pytest.raises(ValidationError, match="workspace_id"):
+        StatusPayload.model_validate(raw)
+
+
+def test_status_payload_rejects_overlapping_attempt_id_across_sections() -> None:
+    raw = make_valid_status_payload()
+    raw["paused_attempts"][0]["attempt_id"] = "att-100"
+    with pytest.raises(ValidationError, match="attempt_id"):
         StatusPayload.model_validate(raw)
 
 
@@ -238,29 +471,7 @@ def test_status_payload_accepts_abandoned_when_include_abandoned_true() -> None:
     assert status.interactions[-1].disposition == "ABANDONED"
 
 
-def test_interaction_summary_open_requires_sub_phase() -> None:
-    raw = make_valid_status_payload()
-    raw["interactions"][0]["sub_phase"] = None
-    with pytest.raises(ValidationError, match="sub_phase"):
-        StatusPayload.model_validate(raw)
-
-
-def test_interaction_summary_consolidated_rejects_sub_phase() -> None:
-    raw = make_valid_status_payload()
-    raw["interactions"][0] = {
-        "attempt_id": "att-098",
-        "assessment_id": "asmt-008",
-        "workspace_id": "ws-01j9x2",
-        "disposition": "CONSOLIDATED",
-        "sub_phase": "awaiting_debrief",
-        "deferred_at": None,
-        "abandoned_at": None,
-    }
-    with pytest.raises(ValidationError, match="sub_phase"):
-        StatusPayload.model_validate(raw)
-
-
-def test_interaction_summary_consolidated_rejects_deferred_at() -> None:
+def test_interaction_summary_accepts_valid_consolidated_row() -> None:
     raw = make_valid_status_payload()
     raw["interactions"][0] = {
         "attempt_id": "att-098",
@@ -268,31 +479,91 @@ def test_interaction_summary_consolidated_rejects_deferred_at() -> None:
         "workspace_id": "ws-01j9x2",
         "disposition": "CONSOLIDATED",
         "sub_phase": None,
-        "deferred_at": "2026-12-14T20:00:00Z",
+        "deferred_at": None,
         "abandoned_at": None,
     }
-    with pytest.raises(ValidationError, match="deferred_at"):
-        StatusPayload.model_validate(raw)
+    status = StatusPayload.model_validate(raw)
+    assert status.interactions[0].disposition == "CONSOLIDATED"
 
 
-def test_interaction_summary_abandoned_requires_abandoned_at() -> None:
+@pytest.mark.parametrize(
+    ("row_overrides", "match_text"),
+    [
+        ({"disposition": "OPEN", "sub_phase": None, "abandoned_at": None}, "sub_phase"),
+        (
+            {
+                "disposition": "OPEN",
+                "sub_phase": "awaiting_debrief",
+                "abandoned_at": "2026-12-14T20:00:00Z",
+            },
+            "abandoned_at",
+        ),
+        (
+            {
+                "disposition": "CONSOLIDATED",
+                "sub_phase": "awaiting_debrief",
+                "deferred_at": None,
+                "abandoned_at": None,
+            },
+            "sub_phase",
+        ),
+        (
+            {
+                "disposition": "CONSOLIDATED",
+                "sub_phase": None,
+                "deferred_at": "2026-12-14T20:00:00Z",
+                "abandoned_at": None,
+            },
+            "deferred_at",
+        ),
+        (
+            {
+                "disposition": "CONSOLIDATED",
+                "sub_phase": None,
+                "deferred_at": None,
+                "abandoned_at": "2026-12-14T20:00:00Z",
+            },
+            "abandoned_at",
+        ),
+        (
+            {
+                "disposition": "ABANDONED",
+                "sub_phase": "awaiting_evaluation",
+                "deferred_at": None,
+                "abandoned_at": "2026-12-14T20:00:00Z",
+            },
+            "sub_phase",
+        ),
+        (
+            {
+                "disposition": "ABANDONED",
+                "sub_phase": None,
+                "deferred_at": "2026-12-14T20:00:00Z",
+                "abandoned_at": "2026-12-14T20:00:00Z",
+            },
+            "deferred_at",
+        ),
+        (
+            {
+                "disposition": "ABANDONED",
+                "sub_phase": None,
+                "deferred_at": None,
+                "abandoned_at": None,
+            },
+            "abandoned_at",
+        ),
+    ],
+)
+def test_interaction_summary_rejects_invalid_disposition_combinations(
+    row_overrides: dict[str, Any], match_text: str
+) -> None:
     raw = make_valid_status_payload(include_abandoned=True)
-    raw["interactions"].append(
-        {
-            "attempt_id": "att-050",
-            "assessment_id": "asmt-005",
-            "workspace_id": "ws-01j9x2",
-            "disposition": "ABANDONED",
-            "sub_phase": None,
-            "deferred_at": None,
-            "abandoned_at": None,
-        }
-    )
-    with pytest.raises(ValidationError, match="abandoned_at"):
+    raw["interactions"][0].update(row_overrides)
+    with pytest.raises(ValidationError, match=match_text):
         StatusPayload.model_validate(raw)
 
 
-# --- DebriefCheckpoint & ConsolidationResult ---
+# --- DebriefCheckpoint, ConsolidationResult, InteractionDetail & ObservationBatch (CR-05) ---
 
 
 def test_debrief_checkpoint_accepts_valid_structured_progress() -> None:
@@ -314,7 +585,32 @@ def test_consolidation_result_accepts_valid_statuses(status: str) -> None:
     assert res.status == status
 
 
-# --- CLI JSON Schema Export & Closed-Object Parity ---
+def test_interaction_detail_accepts_valid_debrief_view() -> None:
+    detail = InteractionDetail.model_validate(make_valid_interaction_detail())
+    assert detail.checkpoint is not None
+    assert detail.evaluation is not None
+
+
+def test_interaction_detail_rejects_mismatched_checkpoint_attempt_id() -> None:
+    raw = make_valid_interaction_detail()
+    raw["checkpoint"]["attempt_id"] = "att-other"
+    with pytest.raises(ValidationError, match="attempt_id"):
+        InteractionDetail.model_validate(raw)
+
+
+def test_observation_batch_accepts_valid_observations() -> None:
+    batch = ObservationBatch.model_validate(make_valid_observation_batch())
+    assert batch.observations[0].kind == "PRACTICED"
+
+
+def test_observation_batch_rejects_invalid_observation_kind() -> None:
+    raw = make_valid_observation_batch()
+    raw["observations"][0]["kind"] = "MASTERED"
+    with pytest.raises(ValidationError):
+        ObservationBatch.model_validate(raw)
+
+
+# --- CLI JSON Schema Export & Nested Closed-Object Parity (CR-01, CR-13) ---
 
 
 def _assert_all_objects_forbid_additional_properties(node: Any, path: str = "$") -> None:
@@ -349,23 +645,32 @@ def test_exported_cli_json_schemas_declare_additional_properties_false(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("filename", "payload"),
+    ("filename", "payload", "nested_path"),
     [
-        ("workspace-marker.schema.json", make_valid_workspace_marker()),
-        ("cli-status.schema.json", make_valid_status_payload()),
-        ("debrief-checkpoint.schema.json", make_valid_debrief_checkpoint()),
-        ("consolidation-result.schema.json", make_valid_consolidation_result()),
-        ("cli-error.schema.json", make_valid_cli_error()),
+        ("workspace-marker.schema.json", make_valid_workspace_marker(), ()),
+        ("cli-status.schema.json", make_valid_status_payload(), ()),
+        ("cli-status.schema.json", make_valid_status_payload(), ("active_attempt",)),
+        ("cli-status.schema.json", make_valid_status_payload(), ("paused_attempts", 0)),
+        ("cli-status.schema.json", make_valid_status_payload(), ("interactions", 0)),
+        ("debrief-checkpoint.schema.json", make_valid_debrief_checkpoint(), ()),
+        ("consolidation-result.schema.json", make_valid_consolidation_result(), ()),
+        ("cli-error.schema.json", make_valid_cli_error_envelope(), ()),
+        ("cli-error.schema.json", make_valid_cli_error_envelope(), ("error",)),
+        ("interaction-detail.schema.json", make_valid_interaction_detail(), ("checkpoint",)),
+        ("observations.schema.json", make_valid_observation_batch(), ("observations", 0)),
     ],
 )
-def test_exported_cli_json_schemas_reject_extra_properties_at_runtime(
-    tmp_path: Path, filename: str, payload: dict[str, Any]
+def test_exported_cli_json_schemas_reject_nested_extra_properties_at_runtime(
+    tmp_path: Path,
+    filename: str,
+    payload: dict[str, Any],
+    nested_path: tuple[str | int, ...],
 ) -> None:
     export_cli_json_schemas(tmp_path)
     schema = json.loads((tmp_path / filename).read_text(encoding="utf-8"))
     jsonschema.validate(instance=payload, schema=schema)
 
     bad = copy.deepcopy(payload)
-    bad["undeclared_extra"] = True
+    _set_nested(bad, nested_path, "undeclared_extra", True)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(instance=bad, schema=schema)

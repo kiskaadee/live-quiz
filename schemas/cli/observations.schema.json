@@ -1,0 +1,62 @@
+{
+  "$defs": {
+    "ObservationInput": {
+      "additionalProperties": false,
+      "description": "Single contextual observation submitted via observe or interaction consolidate.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "INTRODUCED",
+            "EXPLORED",
+            "PRACTICED"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "objective_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Objective Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "objective_id",
+        "kind"
+      ],
+      "title": "ObservationInput",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Structured --observations payload for learningctl interaction consolidate.",
+  "properties": {
+    "observations": {
+      "items": {
+        "$ref": "#/$defs/ObservationInput"
+      },
+      "minItems": 1,
+      "title": "Observations",
+      "type": "array"
+    }
+  },
+  "required": [
+    "observations"
+  ],
+  "title": "ObservationBatch",
+  "type": "object"
+}
