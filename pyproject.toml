@@ -7,10 +7,28 @@ name = "live-quiz"
 version = "0.1.0"
 description = "Unified local LMS (lmsd + learningctl + SPA) and portable AI assessment skills"
 readme = "README.md"
+license = "Unlicense"
+authors = [{ name = "kiskaadee", email = "fcortesbio@gmail.com" }]
 requires-python = ">=3.11"
+keywords = ["lms", "assessment", "quiz", "sqlite", "fastapi", "ai-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Education",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: The Unlicense (Unlicense)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "pydantic>=2.10,<3.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kiskaadee/live-quiz"
+Repository = "https://github.com/kiskaadee/live-quiz"
+Issues = "https://github.com/kiskaadee/live-quiz/issues"
 
 [project.scripts]
 lmsd = "live_quiz.daemon:main"
