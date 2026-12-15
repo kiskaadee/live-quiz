@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from live_quiz.store.health import (
+    DbErrorCode,
+    DbHealthError,
+    DbHealthStatus,
+    inspect_db_health,
+    open_verified_connection,
+)
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import (
     CURRENT_SCHEMA_VERSION,
@@ -11,7 +18,12 @@ from live_quiz.store.schema import (
 
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
+    "DbErrorCode",
+    "DbHealthError",
+    "DbHealthStatus",
     "SCHEMA_V1_STATEMENTS",
     "apply_migrations",
     "configure_connection",
+    "inspect_db_health",
+    "open_verified_connection",
 ]
