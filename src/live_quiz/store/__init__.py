@@ -10,6 +10,7 @@ from live_quiz.store.health import (
     open_verified_connection,
 )
 from live_quiz.store.migrations import apply_migrations
+from live_quiz.store.reconcile import reconcile_startup_attempts
 from live_quiz.store.schema import (
     CURRENT_SCHEMA_VERSION,
     SCHEMA_V1_STATEMENTS,
@@ -26,4 +27,5 @@ __all__ = [
     "configure_connection",
     "inspect_db_health",
     "open_verified_connection",
+    "reconcile_startup_attempts",
 ]
