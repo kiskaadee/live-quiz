@@ -598,9 +598,51 @@ def test_interaction_detail_rejects_mismatched_checkpoint_attempt_id() -> None:
         InteractionDetail.model_validate(raw)
 
 
+def test_interaction_detail_rejects_mismatched_evaluation_attempt_id() -> None:
+    raw = make_valid_interaction_detail()
+    raw["evaluation"]["attempt_id"] = "att-other"
+    with pytest.raises(ValidationError, match="attempt_id"):
+        InteractionDetail.model_validate(raw)
+
+
+def test_interaction_detail_rejects_mismatched_evaluation_assessment_id() -> None:
+    raw = make_valid_interaction_detail()
+    raw["evaluation"]["assessment_id"] = "asmt-other"
+    with pytest.raises(ValidationError, match="assessment_id"):
+        InteractionDetail.model_validate(raw)
+
+
+def test_interaction_detail_rejects_evaluation_when_awaiting_evaluation() -> None:
+    raw = make_valid_interaction_detail()
+    raw["interaction"]["sub_phase"] = "awaiting_evaluation"
+    with pytest.raises(ValidationError, match="awaiting_evaluation"):
+        InteractionDetail.model_validate(raw)
+
+
+def test_interaction_detail_rejects_missing_evaluation_when_awaiting_debrief() -> None:
+    raw = make_valid_interaction_detail()
+    raw["evaluation"] = None
+    with pytest.raises(ValidationError, match="evaluation"):
+        InteractionDetail.model_validate(raw)
+
+
+def test_interaction_detail_rejects_missing_evaluation_when_consolidated() -> None:
+    raw = make_valid_interaction_detail()
+    raw["interaction"]["disposition"] = "CONSOLIDATED"
+    raw["interaction"]["sub_phase"] = None
+    raw["evaluation"] = None
+    with pytest.raises(ValidationError, match="evaluation"):
+        InteractionDetail.model_validate(raw)
+
+
 def test_observation_batch_accepts_valid_observations() -> None:
     batch = ObservationBatch.model_validate(make_valid_observation_batch())
     assert batch.observations[0].kind == "PRACTICED"
+
+
+def test_observation_batch_rejects_empty_observations() -> None:
+    with pytest.raises(ValidationError):
+        ObservationBatch.model_validate({"observations": []})
 
 
 def test_observation_batch_rejects_invalid_observation_kind() -> None:

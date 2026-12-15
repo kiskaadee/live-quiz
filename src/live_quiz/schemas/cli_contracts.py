@@ -279,11 +279,29 @@ class InteractionDetail(StrictBaseModel):
                 f"checkpoint attempt_id '{self.checkpoint.attempt_id}' does not match "
                 f"interaction attempt_id '{expected_id}'"
             )
-        if self.evaluation is not None and self.evaluation.attempt_id != expected_id:
-            raise ValueError(
-                f"evaluation attempt_id '{self.evaluation.attempt_id}' does not match "
-                f"interaction attempt_id '{expected_id}'"
-            )
+        if self.evaluation is not None:
+            if self.evaluation.attempt_id != expected_id:
+                raise ValueError(
+                    f"evaluation attempt_id '{self.evaluation.attempt_id}' does not match "
+                    f"interaction attempt_id '{expected_id}'"
+                )
+            if self.evaluation.assessment_id != self.interaction.assessment_id:
+                raise ValueError(
+                    f"evaluation assessment_id '{self.evaluation.assessment_id}' does not match "
+                    f"interaction assessment_id '{self.interaction.assessment_id}'"
+                )
+
+        if self.interaction.disposition == "OPEN":
+            if self.interaction.sub_phase == "awaiting_evaluation" and self.evaluation is not None:
+                raise ValueError(
+                    "OPEN interaction in awaiting_evaluation must have evaluation=None"
+                )
+            if self.interaction.sub_phase == "awaiting_debrief" and self.evaluation is None:
+                raise ValueError(
+                    "OPEN interaction in awaiting_debrief requires non-null evaluation"
+                )
+        elif self.interaction.disposition == "CONSOLIDATED" and self.evaluation is None:
+            raise ValueError("CONSOLIDATED interaction requires non-null evaluation")
         return self
 
 
