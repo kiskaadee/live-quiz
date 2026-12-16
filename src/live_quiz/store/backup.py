@@ -25,6 +25,11 @@ def _fsync_path(path: Path, *, is_directory: bool = False) -> None:
         os.close(fd)
 
 
+def _unlink_wal_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+
 def backup_db(
     source_path: Path,
     dest_path: Path,
@@ -35,8 +40,10 @@ def backup_db(
 
     Opens ``source_path`` read-only via SQLite URI mode, copies pages into a
     temporary file staged in ``dest_path.parent``, verifies integrity with
-    ``PRAGMA quick_check``, fsyncs the staged file, atomically replaces
-    ``dest_path``, and fsyncs ``dest_path.parent``.
+    ``PRAGMA quick_check``, converts the staged copy to ``DELETE`` journal mode
+    so the promoted artifact is self-contained, fsyncs the staged file,
+    atomically replaces ``dest_path``, unlinks any stale WAL sidecars, and
+    fsyncs ``dest_path.parent``.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     # Why: Stage inside dest_path.parent so os.replace is guaranteed to be on
@@ -64,19 +71,29 @@ def backup_db(
                 raise BackupVerificationError(
                     f"Staged backup failed PRAGMA quick_check: {quick_check_rows!r}"
                 )
+            # Why: conn.backup() copies page 1 verbatim (including WAL header bytes).
+            # Switching the staged copy to DELETE makes the promoted backup a
+            # self-contained single-file artifact readable even on read-only storage.
+            journal_row = stage_conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+            if journal_row is None or str(journal_row[0]).lower() == "wal":
+                raise BackupVerificationError(
+                    f"Staged backup failed to switch out of WAL mode: {journal_row!r}"
+                )
         finally:
             if stage_conn is not None:
                 stage_conn.close()
             if source_conn is not None:
                 source_conn.close()
 
-        # Why: Flush staged file contents before atomic rename, then flush the
-        # parent directory entry so the new dest_path pointer is durable.
+        # Why: Flush staged file contents before atomic rename, then remove any
+        # stale destination sidecars and flush the parent directory entry.
         _fsync_path(stage_path)
         os.replace(stage_path, dest_path)
+        _unlink_wal_sidecars(dest_path)
         _fsync_path(dest_path.parent, is_directory=True)
     finally:
         stage_path.unlink(missing_ok=True)
+        _unlink_wal_sidecars(stage_path)
 
     return dest_path
 

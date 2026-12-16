@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from live_quiz.store.backup import BackupVerificationError, backup_db, backup_db_async
+from live_quiz.store.health import inspect_db_health
 from live_quiz.store.migrations import apply_migrations
 
 
@@ -273,3 +274,36 @@ def test_backup_db_async_runs_off_event_loop(
     assert ticks >= 3
     assert fsync_thread_ids
     assert all(tid != main_thread_id for tid in fsync_thread_ids)
+
+
+def test_promoted_backup_is_self_contained_non_wal_with_no_stale_sidecars(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "lms.sqlite3"
+    _create_populated_db(source_path, row_count=5)
+    backup_dir = tmp_path / "backups"
+    dest_path = backup_dir / "snap.sqlite3"
+
+    backup_db(source_path, dest_path)
+
+    ro_conn = sqlite3.connect(f"file:{dest_path}?mode=ro", uri=True)
+    try:
+        mode_row = ro_conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode_row is not None
+        assert str(mode_row[0]).lower() == "delete"
+    finally:
+        ro_conn.close()
+
+    assert inspect_db_health(dest_path).ok is True
+
+    # Plant stale sidecars beside dest_path and promote a second backup.
+    Path(f"{dest_path}-wal").write_bytes(b"stale-wal")
+    Path(f"{dest_path}-shm").write_bytes(b"stale-shm")
+
+    backup_db(source_path, dest_path)
+
+    stray_sidecars = [
+        p.name for p in backup_dir.iterdir() if p.name.endswith(("-wal", "-shm"))
+    ]
+    assert stray_sidecars == []
+    assert inspect_db_health(dest_path).ok is True
