@@ -39,15 +39,38 @@ class DbHealthError(Exception):
         super().__init__(f"{code}: {detail}")
 
 
+_INACCESSIBLE_SQLITE_PRIMARY_CODES: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_CANTOPEN,
+    }
+)
+_INACCESSIBLE_ERROR_TOKENS: tuple[str, ...] = (
+    "locked",
+    "busy",
+    "unable to open",
+    "permission",
+    "readonly",
+)
+
+
 def inspect_db_health(db_path: Path) -> DbHealthStatus:
-    """Inspect a SQLite database without mutating it or creating files/sidecars.
+    """Inspect a SQLite database without mutating schema/data or creating missing DB files.
 
     Verifies existence, file type, readability, lock availability, structural
     integrity (``PRAGMA quick_check``), and ``PRAGMA user_version`` against
     ``CURRENT_SCHEMA_VERSION``.
+
+    Note: Opening a WAL-mode database with ``?mode=ro`` still requires SQLite
+    to access or create ``-shm``/``-wal`` sidecars when absent, so a healthy WAL
+    database in a read-only parent directory without sidecars fails closed as
+    ``MISSING_OR_LOCKED``.
     """
-    # Why: Check existence, directory status, and permissions before calling sqlite3.connect
-    # so missing or unreadable paths fail closed without touching the filesystem.
+    # Why: Check existence and directory status before calling sqlite3.connect so
+    # missing or directory paths fail closed without touching the filesystem.
     if not db_path.exists():
         return DbHealthStatus(
             ok=False,
@@ -62,16 +85,10 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
             schema_version=None,
             detail=f"Database path is a directory: {db_path}",
         )
-    if not os.access(db_path, os.R_OK):
-        return DbHealthStatus(
-            ok=False,
-            error_code="MISSING_OR_LOCKED",
-            schema_version=None,
-            detail=f"Database file is not readable: {db_path}",
-        )
 
-    # Why: URI ?mode=ro prevents SQLite from creating WAL/SHM sidecars or repairing
-    # corrupt files, and timeout=0.05 fails fast when another process holds an exclusive lock.
+    # Why: URI ?mode=ro prevents schema/data writes and missing-DB creation,
+    # while timeout=0.05 fails fast when another process holds an exclusive lock.
+    # Note that WAL-mode databases may still require -shm/-wal sidecar access.
     ro_uri = f"file:{quote(os.fspath(db_path), safe='/')}?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
@@ -87,18 +104,16 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
 
         version_row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(version_row[0]) if version_row is not None else 0
-    except PermissionError as exc:
-        return DbHealthStatus(
-            ok=False,
-            error_code="MISSING_OR_LOCKED",
-            schema_version=None,
-            detail=f"Database file is not readable ({db_path}): {exc}",
-        )
     except sqlite3.OperationalError as exc:
-        # Why: OperationalError is a DatabaseError subclass; inspect its message first so
-        # lock contention and open failures map to MISSING_OR_LOCKED rather than CORRUPT.
+        # Why: OperationalError is a DatabaseError subclass; inspect its SQLite
+        # primary result code and message first so lock contention and read/open
+        # access failures (including WAL sidecar creation on read-only storage)
+        # map to MISSING_OR_LOCKED rather than CORRUPT.
+        primary_code = exc.sqlite_errorcode & 0xFF
         msg = str(exc).lower()
-        if any(token in msg for token in ("locked", "busy", "unable to open", "permission")):
+        if primary_code in _INACCESSIBLE_SQLITE_PRIMARY_CODES or any(
+            token in msg for token in _INACCESSIBLE_ERROR_TOKENS
+        ):
             return DbHealthStatus(
                 ok=False,
                 error_code="MISSING_OR_LOCKED",

@@ -5,13 +5,13 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+
 from live_quiz.store.health import (
     DbHealthError,
     DbHealthStatus,
     inspect_db_health,
     open_verified_connection,
 )
-
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import CURRENT_SCHEMA_VERSION
 
@@ -147,6 +147,37 @@ def test_unreadable_permissions_fails_closed_as_missing_or_locked(tmp_path: Path
         assert exc_info.value.code == "MISSING_OR_LOCKED"
     finally:
         db_path.chmod(0o600)
+
+
+def test_readonly_dir_wal_db_fails_closed_as_missing_or_locked_not_corrupt(
+    tmp_path: Path,
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX directory mode 0o555")
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "lms.sqlite3"
+    _create_migrated_db(db_path)
+    for sidecar in state_dir.glob("lms.sqlite3-*"):
+        sidecar.unlink()
+
+    state_dir.chmod(0o555)
+    try:
+        status = inspect_db_health(db_path)
+        assert status.ok is False
+        assert status.error_code == "MISSING_OR_LOCKED"
+        assert status.detail
+
+        with pytest.raises(DbHealthError) as exc_info:
+            open_verified_connection(db_path)
+        assert exc_info.value.code == "MISSING_OR_LOCKED"
+    finally:
+        state_dir.chmod(0o755)
+
+    restored = inspect_db_health(db_path)
+    assert restored.ok is True
+    assert restored.error_code is None
 
 
 def test_corrupted_db_header_fails_closed_without_mutating_file(tmp_path: Path) -> None:
