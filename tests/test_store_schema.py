@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import CURRENT_SCHEMA_VERSION, configure_connection
 

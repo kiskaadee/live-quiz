@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from live_quiz.store.backup import BackupVerificationError, backup_db, backup_db_async
 
+from live_quiz.store.backup import BackupVerificationError, backup_db, backup_db_async
 from live_quiz.store.migrations import apply_migrations
 
 

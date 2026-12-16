@@ -8,14 +8,14 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from live_quiz import cli
 from live_quiz.store.admin import (
     backup_db,
     inspect_db_health,
     migrate_db,
     provision_db,
 )
-
-from live_quiz import cli
 from live_quiz.store.health import DbHealthError
 from live_quiz.store.schema import CURRENT_SCHEMA_VERSION
 

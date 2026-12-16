@@ -7,9 +7,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from live_quiz.store.reconcile import reconcile_startup_attempts
 
 from live_quiz.store.migrations import apply_migrations
+from live_quiz.store.reconcile import reconcile_startup_attempts
 
 
 @dataclass(frozen=True)
