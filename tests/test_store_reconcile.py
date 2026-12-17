@@ -334,3 +334,31 @@ def test_reconcile_rolls_back_atomically_on_error(db_conn: sqlite3.Connection) -
     after = _fetch_attempts(db_conn)
     assert after["att-1"] == att_1
     assert after["att-fail"] == att_fail
+
+
+def test_reconcile_rejects_already_open_transaction(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        apply_migrations(conn)
+        conn.execute(
+            "INSERT INTO workspaces (workspace_id, root_path, label, created_at) "
+            "VALUES ('ws-uncommitted', '/tmp/u', 'U', '2026-12-15T00:00:00Z')"
+        )
+        assert conn.in_transaction is True
+
+        with pytest.raises(RuntimeError, match="already-open transaction"):
+            reconcile_startup_attempts(conn)
+
+        assert conn.in_transaction is True
+    finally:
+        conn.close()
+
+    check = sqlite3.connect(db_path)
+    try:
+        row = check.execute(
+            "SELECT COUNT(*) FROM workspaces WHERE workspace_id = 'ws-uncommitted'"
+        ).fetchone()
+        assert row == (0,)
+    finally:
+        check.close()

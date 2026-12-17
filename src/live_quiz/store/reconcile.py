@@ -13,18 +13,23 @@ def reconcile_startup_attempts(
 ) -> list[str]:
     """Transition all stale ``ACTIVE`` attempts to ``PAUSED`` on daemon startup.
 
-    Runs atomically inside a ``BEGIN IMMEDIATE`` transaction, preserving
-    ``accumulated_active_ns``, ``time_limit_ns``, ``wall_clock_duration_ns``,
-    and ``terminated_at`` while updating ``status`` and ``updated_at``.
-    Non-``ACTIVE`` rows are left untouched. Returns the reconciled ``attempt_id``
-    values in deterministic order.
+    Raises ``RuntimeError`` without mutating the database if ``conn`` already has
+    an open transaction. Runs atomically inside a ``BEGIN IMMEDIATE`` transaction,
+    preserving ``accumulated_active_ns``, ``time_limit_ns``,
+    ``wall_clock_duration_ns``, and ``terminated_at`` while updating ``status``
+    and ``updated_at``. Non-``ACTIVE`` rows are left untouched. Returns the
+    reconciled ``attempt_id`` values in deterministic order.
     """
+    if conn.in_transaction:
+        raise RuntimeError(
+            "reconcile_startup_attempts() cannot run inside an already-open transaction"
+        )
+
     timestamp = now if now is not None else datetime.now(UTC).isoformat()
 
     # Why: BEGIN IMMEDIATE acquires a write lock up front so concurrent writers
     # cannot interleave between reading ACTIVE rows and transitioning them to PAUSED.
-    if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         rows = conn.execute(
             "SELECT attempt_id FROM attempts WHERE status = 'ACTIVE' ORDER BY attempt_id"

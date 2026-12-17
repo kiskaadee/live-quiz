@@ -150,6 +150,30 @@ def test_apply_migrations_is_idempotent_and_rejects_future_version(tmp_path: Pat
         future_conn.close()
 
 
+def test_apply_migrations_rejects_already_open_transaction(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE caller_work (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO caller_work VALUES (1)")
+        assert conn.in_transaction is True
+
+        with pytest.raises(RuntimeError, match="already-open transaction"):
+            apply_migrations(conn)
+
+        assert conn.in_transaction is True
+    finally:
+        conn.close()
+
+    check = sqlite3.connect(db_path)
+    try:
+        row = check.execute("SELECT COUNT(*) FROM caller_work").fetchone()
+        assert row == (0,)
+        assert _user_version(check) == 0
+    finally:
+        check.close()
+
+
 def test_foreign_keys_block_orphan_rows(migrated_conn: sqlite3.Connection) -> None:
     _seed_base_chain(migrated_conn)
     now = "2026-12-15T00:00:00Z"
