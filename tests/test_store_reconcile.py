@@ -249,10 +249,14 @@ def test_reconcile_leaves_non_active_attempts_untouched(
         assert after[snap.attempt_id] == snap
 
 
-def test_reconcile_empty_and_idempotent(db_conn: sqlite3.Connection) -> None:
+def test_reconcile_on_empty_table_returns_empty_list(db_conn: sqlite3.Connection) -> None:
     assert reconcile_startup_attempts(db_conn, now="2026-12-15T05:00:00+00:00") == []
     assert db_conn.in_transaction is False
 
+
+def test_reconcile_defaults_updated_at_to_tz_aware_iso_timestamp(
+    db_conn: sqlite3.Connection,
+) -> None:
     _seed_workspace_and_assessment(
         db_conn, workspace_id="ws-1", assessment_id="asmt-1", root_path="/tmp/ws-1"
     )
@@ -272,16 +276,38 @@ def test_reconcile_empty_and_idempotent(db_conn: sqlite3.Connection) -> None:
         ),
     )
 
-    first = reconcile_startup_attempts(db_conn)
-    assert first == ["att-1"]
+    assert reconcile_startup_attempts(db_conn) == ["att-1"]
 
-    after_first = _fetch_attempts(db_conn)["att-1"]
-    assert after_first.status == "PAUSED"
-    parsed_ts = datetime.fromisoformat(after_first.updated_at)
+    after = _fetch_attempts(db_conn)["att-1"]
+    assert after.status == "PAUSED"
+    parsed_ts = datetime.fromisoformat(after.updated_at)
     assert parsed_ts.tzinfo is not None
 
-    second = reconcile_startup_attempts(db_conn, now="2026-12-15T06:00:00+00:00")
-    assert second == []
+
+def test_reconcile_is_idempotent_on_rerun(db_conn: sqlite3.Connection) -> None:
+    _seed_workspace_and_assessment(
+        db_conn, workspace_id="ws-1", assessment_id="asmt-1", root_path="/tmp/ws-1"
+    )
+    _insert_attempt(
+        db_conn,
+        _AttemptSnapshot(
+            attempt_id="att-1",
+            workspace_id="ws-1",
+            assessment_id="asmt-1",
+            status="ACTIVE",
+            accumulated_active_ns=42,
+            time_limit_ns=None,
+            wall_clock_duration_ns=100,
+            created_at="2026-12-15T01:00:00+00:00",
+            updated_at="2026-12-15T01:00:00+00:00",
+            terminated_at=None,
+        ),
+    )
+
+    assert reconcile_startup_attempts(db_conn, now="2026-12-15T05:00:00+00:00") == ["att-1"]
+    after_first = _fetch_attempts(db_conn)["att-1"]
+
+    assert reconcile_startup_attempts(db_conn, now="2026-12-15T06:00:00+00:00") == []
     assert _fetch_attempts(db_conn)["att-1"] == after_first
 
 
