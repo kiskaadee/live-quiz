@@ -408,12 +408,12 @@ def test_admin_reexports_backup_db_and_inspect_db_health(tmp_path: Path) -> None
     assert inspect_db_health(dest_path).ok is True
 
 
-def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
-    """Verify AC-SVC-05 / AC-SVC-08: cli.py never imports live_quiz.store or sqlite3."""
-    cli_path = Path(cli.__file__).resolve()
-    tree = ast.parse(cli_path.read_text(encoding="utf-8"), filename=str(cli_path))
+def _assert_ast_isolates_store_and_sqlite3(source: str, *, filename: str) -> None:
+    """Assert that source never imports or accesses live_quiz.store or sqlite3."""
+    tree = ast.parse(source, filename=filename)
 
     forbidden_prefixes = ("live_quiz.store", "sqlite3")
+    forbidden_relative_prefixes = ("store",)
     forbidden_names = {
         "provision_db",
         "migrate_db",
@@ -421,8 +421,12 @@ def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
         "backup_db_async",
         "inspect_db_health",
         "open_verified_connection",
+        "apply_migrations",
+        "reconcile_startup_attempts",
+        "configure_connection",
         "sqlite3",
         "admin",
+        "store",
     }
 
     for node in ast.walk(tree):
@@ -436,6 +440,11 @@ def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
             assert not module.startswith(forbidden_prefixes), (
                 f"Forbidden import from: {module}"
             )
+            if node.level > 0:
+                assert not any(
+                    module == prefix or module.startswith(f"{prefix}.")
+                    for prefix in forbidden_relative_prefixes
+                ), f"Forbidden relative import from: {'.' * node.level}{module}"
             for alias in node.names:
                 assert alias.name not in forbidden_names, (
                     f"Forbidden symbol import {alias.name} from {module}"
@@ -444,6 +453,33 @@ def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
             assert node.attr not in forbidden_names, (
                 f"Forbidden attribute access: {node.attr}"
             )
+
+
+def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
+    """Verify AC-SVC-05 / AC-SVC-08: cli.py never imports live_quiz.store or sqlite3."""
+    cli_path = Path(cli.__file__).resolve()
+    _assert_ast_isolates_store_and_sqlite3(
+        cli_path.read_text(encoding="utf-8"),
+        filename=str(cli_path),
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "from live_quiz import store",
+        "from . import store",
+        "from .store import health",
+        "from .store.admin import migrate_db",
+        "live_quiz.store.apply_migrations()",
+        "from . import reconcile_startup_attempts",
+        "from . import configure_connection",
+    ],
+)
+def test_ast_isolation_guard_rejects_forbidden_store_references(snippet: str) -> None:
+    """Verify the AST isolation guard catches package, relative, and attribute access."""
+    with pytest.raises(AssertionError):
+        _assert_ast_isolates_store_and_sqlite3(snippet, filename="<synthetic>")
 
 
 def test_learningctl_main_does_not_create_db_or_touch_store_admin(
