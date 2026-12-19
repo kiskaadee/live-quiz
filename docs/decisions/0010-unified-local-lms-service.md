@@ -36,7 +36,7 @@ Collapse the assessment engine and learning registry into a **single unified loc
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
 - **`DEF-03`:** Exact session capability token transport (launch-URL bootstrap to `HttpOnly` cookie vs. custom header), token entropy, HTTP error status codes, optional idle/disconnect pause-timeout mechanics, and offline `validate` CLI flags/output schema.
-- **`DEF-04`:** Exact `.learning-workspace` optional metadata fields, `learningctl` subcommand/flag spellings, JSON error/response schemas, opt-in `ABANDONED` listing flag, optional read-only JSON export, and `learningctl.md` (planned CLI contract).
+- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#2`–`#4`)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
 - **`DEF-05`:** Exact systemd `.socket`/`.service`/`.timer` directives, UDS path/group/modes, private IPC wire framing, XDG runtime/state paths, admin migrate/restore tooling, and backup retention/external sync target.
 
 ## Alternatives Considered
