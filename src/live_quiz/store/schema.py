@@ -193,4 +193,10 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
         "CREATE INDEX IF NOT EXISTS idx_observations_workspace_obj "
         "ON observations(workspace_id, objective_id)"
     ),
+    # Why: AC-SEC-04 guarantees at most one ACTIVE attempt globally; enforcing
+    # this via a partial unique index eliminates check-then-act concurrency races.
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_single_active "
+        "ON attempts(status) WHERE status = 'ACTIVE'"
+    ),
 )

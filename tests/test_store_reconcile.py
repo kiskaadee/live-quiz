@@ -134,10 +134,10 @@ def test_reconcile_transitions_active_attempts_and_preserves_timing(
         terminated_at=None,
     )
     att_2 = _AttemptSnapshot(
-        attempt_id="att-active-2",
+        attempt_id="att-paused-1",
         workspace_id="ws-2",
         assessment_id="asmt-2",
-        status="ACTIVE",
+        status="PAUSED",
         accumulated_active_ns=0,
         time_limit_ns=None,
         wall_clock_duration_ns=500_000,
@@ -151,22 +151,21 @@ def test_reconcile_transitions_active_attempts_and_preserves_timing(
     reconcile_ts = "2026-12-15T05:00:00+00:00"
     reconciled = reconcile_startup_attempts(db_conn, now=reconcile_ts)
 
-    assert len(reconciled) == 2
-    assert set(reconciled) == {"att-active-1", "att-active-2"}
+    assert reconciled == ["att-active-1"]
     assert db_conn.in_transaction is False
 
     after = _fetch_attempts(db_conn)
-    for original in (att_1, att_2):
-        updated = after[original.attempt_id]
-        assert updated.status == "PAUSED"
-        assert updated.updated_at == reconcile_ts
-        assert updated.terminated_at is None
-        # Why: AC-TIM-03 requires preserving accumulated_active_ns across crashes/reboots
-        # without subtracting monotonic timestamps or producing negative/underflow values.
-        assert updated.accumulated_active_ns == original.accumulated_active_ns
-        assert updated.time_limit_ns == original.time_limit_ns
-        assert updated.wall_clock_duration_ns == original.wall_clock_duration_ns
-        assert updated.created_at == original.created_at
+    updated = after[att_1.attempt_id]
+    assert updated.status == "PAUSED"
+    assert updated.updated_at == reconcile_ts
+    assert updated.terminated_at is None
+    # Why: AC-TIM-03 requires preserving accumulated_active_ns across crashes/reboots
+    # without subtracting monotonic timestamps or producing negative/underflow values.
+    assert updated.accumulated_active_ns == att_1.accumulated_active_ns
+    assert updated.time_limit_ns == att_1.time_limit_ns
+    assert updated.wall_clock_duration_ns == att_1.wall_clock_duration_ns
+    assert updated.created_at == att_1.created_at
+    assert after["att-paused-1"] == att_2
 
 
 def test_reconcile_leaves_non_active_attempts_untouched(
@@ -295,7 +294,7 @@ def test_reconcile_rolls_back_atomically_on_error(db_conn: sqlite3.Connection) -
         attempt_id="att-1",
         workspace_id="ws-1",
         assessment_id="asmt-1",
-        status="ACTIVE",
+        status="PAUSED",
         accumulated_active_ns=100,
         time_limit_ns=1000,
         wall_clock_duration_ns=200,
@@ -334,6 +333,53 @@ def test_reconcile_rolls_back_atomically_on_error(db_conn: sqlite3.Connection) -
     after = _fetch_attempts(db_conn)
     assert after["att-1"] == att_1
     assert after["att-fail"] == att_fail
+
+
+def test_reconcile_returns_ids_in_deterministic_order_when_multiple_active_exist(
+    db_conn: sqlite3.Connection,
+) -> None:
+    _seed_workspace_and_assessment(
+        db_conn, workspace_id="ws-1", assessment_id="asmt-1", root_path="/tmp/ws-1"
+    )
+    # Drop the single-active partial unique index locally to simulate a legacy or
+    # externally modified DB and prove reconcile_startup_attempts sorts by attempt_id.
+    with db_conn:
+        db_conn.execute("DROP INDEX idx_attempts_single_active")
+
+    # Insert in reverse alphabetical order so rowid order differs from attempt_id order.
+    _insert_attempt(
+        db_conn,
+        _AttemptSnapshot(
+            attempt_id="att-active-2",
+            workspace_id="ws-1",
+            assessment_id="asmt-1",
+            status="ACTIVE",
+            accumulated_active_ns=0,
+            time_limit_ns=None,
+            wall_clock_duration_ns=0,
+            created_at="2026-12-15T01:00:00+00:00",
+            updated_at="2026-12-15T01:00:00+00:00",
+            terminated_at=None,
+        ),
+    )
+    _insert_attempt(
+        db_conn,
+        _AttemptSnapshot(
+            attempt_id="att-active-1",
+            workspace_id="ws-1",
+            assessment_id="asmt-1",
+            status="ACTIVE",
+            accumulated_active_ns=0,
+            time_limit_ns=None,
+            wall_clock_duration_ns=0,
+            created_at="2026-12-15T01:00:00+00:00",
+            updated_at="2026-12-15T01:00:00+00:00",
+            terminated_at=None,
+        ),
+    )
+
+    reconciled = reconcile_startup_attempts(db_conn, now="2026-12-15T05:00:00+00:00")
+    assert reconciled == ["att-active-1", "att-active-2"]
 
 
 def test_reconcile_rejects_already_open_transaction(tmp_path: Path) -> None:

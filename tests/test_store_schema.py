@@ -150,6 +150,61 @@ def test_apply_migrations_is_idempotent_and_rejects_future_version(tmp_path: Pat
         future_conn.close()
 
 
+def test_partial_unique_index_forbids_multiple_active_attempts(
+    migrated_conn: sqlite3.Connection,
+) -> None:
+    now = "2026-12-15T00:00:00Z"
+    migrated_conn.execute(
+        "INSERT INTO workspaces (workspace_id, root_path, label, created_at) VALUES (?, ?, ?, ?)",
+        ("ws-1", "/tmp/ws-1", "Workspace 1", now),
+    )
+    migrated_conn.execute(
+        """
+        INSERT INTO assessments (
+            assessment_id, workspace_id, schema_version,
+            questionnaire_json, rubric_json, questionnaire_sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("asmt-1", "ws-1", 1, "{}", "{}", None, now),
+    )
+
+    def _insert_attempt(attempt_id: str, status: str) -> None:
+        migrated_conn.execute(
+            """
+            INSERT INTO attempts (
+                attempt_id, assessment_id, workspace_id, schema_version,
+                status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+                created_at, updated_at, terminated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (attempt_id, "asmt-1", "ws-1", 1, status, 0, None, 0, now, now, None),
+        )
+
+    _insert_attempt("att-active-1", "ACTIVE")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_attempt("att-active-2", "ACTIVE")
+
+    active_count = migrated_conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE status = 'ACTIVE'"
+    ).fetchone()
+    assert active_count == (1,)
+
+    # Multiple non-ACTIVE attempts may coexist while one attempt is ACTIVE.
+    _insert_attempt("att-paused-1", "PAUSED")
+    _insert_attempt("att-paused-2", "PAUSED")
+
+    # Once the first ACTIVE attempt is paused, a new ACTIVE attempt is permitted.
+    migrated_conn.execute(
+        "UPDATE attempts SET status = 'PAUSED' WHERE attempt_id = 'att-active-1'"
+    )
+    _insert_attempt("att-active-2", "ACTIVE")
+    active_ids = migrated_conn.execute(
+        "SELECT attempt_id FROM attempts WHERE status = 'ACTIVE'"
+    ).fetchall()
+    assert active_ids == [("att-active-2",)]
+
+
 def test_apply_migrations_rejects_already_open_transaction(tmp_path: Path) -> None:
     db_path = tmp_path / "lms.sqlite3"
     conn = sqlite3.connect(db_path)
