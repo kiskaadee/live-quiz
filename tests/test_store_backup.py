@@ -117,11 +117,13 @@ def test_backup_stages_in_dest_parent_and_fsyncs_parent_dir(
     _create_populated_db(source_path, row_count=5)
     dest_path = tmp_path / "backups" / "lms.sqlite3"
 
+    events: list[str] = []
     replace_calls: list[tuple[Path, Path]] = []
     real_replace = os.replace
 
     def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         replace_calls.append((Path(src), Path(dst)))
+        events.append("replace")
         real_replace(src, dst)
 
     fd_info: dict[int, tuple[Path, int]] = {}
@@ -143,6 +145,13 @@ def test_backup_stages_in_dest_parent_and_fsyncs_parent_dir(
         info = fd_info.get(fd)
         if info is not None:
             fsynced_targets.append(info)
+            target_path, _ = info
+            if target_path == dest_path.parent:
+                events.append("fsync:parent")
+            elif target_path.parent == dest_path.parent and target_path.name.endswith(".tmp"):
+                events.append("fsync:stage")
+            else:
+                events.append(f"fsync:unexpected:{target_path}")
         real_fsync(fd)
 
     monkeypatch.setattr(os, "replace", spy_replace)
@@ -164,6 +173,7 @@ def test_backup_stages_in_dest_parent_and_fsyncs_parent_dir(
     assert fsynced_targets[0][0] == staged_src
     assert fsynced_targets[1][0] == dest_path.parent
     assert fsynced_targets[1][1] & getattr(os, "O_DIRECTORY", 0) == getattr(os, "O_DIRECTORY", 0)
+    assert events == ["fsync:stage", "replace", "fsync:parent"]
     assert _tmp_files_in(dest_path.parent) == []
 
 
@@ -202,6 +212,54 @@ def test_quick_check_failure_rolls_back_and_preserves_prior_backup(
         # while PRAGMA quick_check on the staged backup reports corruption.
         if ".tmp" in str(database):
             kwargs["factory"] = FailingQuickCheckConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fake_connect)
+
+    with pytest.raises(BackupVerificationError):
+        backup_db(source_path, dest_path)
+
+    assert _tmp_files_in(dest_path.parent) == []
+    assert dest_path.read_bytes() == prior_bytes
+    assert _read_workspace_ids(dest_path) == prior_ids
+
+
+def test_wal_to_delete_failure_rolls_back_and_preserves_prior_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_path = tmp_path / "lms.sqlite3"
+    _create_populated_db(source_path, row_count=3)
+    dest_path = tmp_path / "backups" / "lms.sqlite3"
+
+    backup_db(source_path, dest_path)
+    prior_bytes = dest_path.read_bytes()
+    prior_ids = _read_workspace_ids(dest_path)
+
+    # Mutate source so a second backup would differ if promoted.
+    conn = sqlite3.connect(source_path)
+    try:
+        conn.execute(
+            "INSERT INTO workspaces (workspace_id, root_path, label, created_at) "
+            "VALUES ('ws-new', '/tmp/new', 'New', '2026-12-15T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    class FailingJournalModeConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            normalized = " ".join(sql.lower().split())
+            if normalized == "pragma journal_mode = delete":
+                return super().execute("SELECT 'wal'")
+            return super().execute(sql, parameters)
+
+    real_connect = sqlite3.connect
+
+    def fake_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        # Why: Intercept only the staged .tmp connection so source reads remain normal
+        # while switching the staged backup from WAL to DELETE reports 'wal'.
+        if ".tmp" in str(database):
+            kwargs["factory"] = FailingJournalModeConnection
         return real_connect(database, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", fake_connect)
@@ -260,30 +318,27 @@ def test_backup_db_async_runs_off_event_loop(
 
     monkeypatch.setattr(os, "fsync", blocking_fsync)
 
-    async def _run() -> tuple[Path, int]:
-        heartbeat_ticks = 0
+    async def _run() -> Path:
         backup_task = asyncio.create_task(backup_db_async(source_path, dest_path))
+        try:
+            # Wait on the event loop until the worker thread is blocked inside fsync.
+            async def _wait_entered() -> None:
+                while not entered_fsync.is_set():
+                    await asyncio.sleep(0.001)
 
-        # Wait on the event loop until the worker thread is blocked inside fsync.
-        async def _wait_entered() -> None:
-            while not entered_fsync.is_set():
-                await asyncio.sleep(0.001)
+            await asyncio.wait_for(_wait_entered(), timeout=2.0)
 
-        await asyncio.wait_for(_wait_entered(), timeout=2.0)
+            # While the worker is blocked inside fsync, the event loop must stay responsive.
+            await asyncio.sleep(0)
+        finally:
+            release_fsync.set()
 
-        # While the worker is blocked inside fsync, the event loop must stay responsive.
-        heartbeat_ticks += 1
-        await asyncio.sleep(0)
-        release_fsync.set()
+        return await asyncio.wait_for(backup_task, timeout=2.0)
 
-        result = await asyncio.wait_for(backup_task, timeout=2.0)
-        return result, heartbeat_ticks
-
-    returned_path, ticks = asyncio.run(_run())
+    returned_path = asyncio.run(_run())
 
     assert returned_path == dest_path
     assert dest_path.exists()
-    assert ticks >= 1
     assert fsync_thread_ids
     assert all(tid != main_thread_id for tid in fsync_thread_ids)
 
