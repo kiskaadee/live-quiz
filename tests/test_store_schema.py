@@ -624,9 +624,10 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
 
 
 @pytest.mark.parametrize(
-    ("sql", "params"),
+    ("seed_consolidation", "sql", "params"),
     [
         pytest.param(
+            False,
             """
             INSERT INTO attempts (
                 attempt_id, assessment_id, workspace_id, schema_version,
@@ -650,6 +651,7 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
             id="attempts.status",
         ),
         pytest.param(
+            False,
             """
             INSERT INTO attempt_responses (
                 attempt_id, question_id, response_status, payload_json, updated_at
@@ -659,6 +661,7 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
             id="attempt_responses.response_status",
         ),
         pytest.param(
+            False,
             """
             INSERT INTO debrief_checkpoints (
                 attempt_id, stage, summary, open_probes_json, updated_at
@@ -668,6 +671,7 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
             id="debrief_checkpoints.stage",
         ),
         pytest.param(
+            False,
             """
             INSERT INTO interactions (
                 interaction_id, attempt_id, disposition, deferred_at, created_at, updated_at
@@ -684,6 +688,7 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
             id="interactions.disposition",
         ),
         pytest.param(
+            True,
             """
             INSERT INTO consolidated_objective_evidence (
                 evidence_id, consolidation_id, objective_id, attainment, rationale, created_at
@@ -693,6 +698,7 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
             id="consolidated_objective_evidence.attainment",
         ),
         pytest.param(
+            False,
             """
             INSERT INTO observations (
                 observation_id, workspace_id, objective_id, kind, note, created_at
@@ -705,11 +711,15 @@ def _seed_consolidation_chain(conn: sqlite3.Connection) -> None:
 )
 def test_enum_check_constraints_reject_invalid_values(
     migrated_conn: sqlite3.Connection,
+    seed_consolidation: bool,
     sql: str,
     params: tuple[object, ...],
 ) -> None:
-    _seed_consolidation_chain(migrated_conn)
-    with pytest.raises(sqlite3.IntegrityError):
+    if seed_consolidation:
+        _seed_consolidation_chain(migrated_conn)
+    else:
+        _seed_base_chain(migrated_conn)
+    with pytest.raises(sqlite3.IntegrityError, match=r"CHECK constraint failed"):
         migrated_conn.execute(sql, params)
 
 

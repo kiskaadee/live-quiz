@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -247,20 +248,47 @@ def test_provision_db_cleans_up_db_and_sidecars_on_fresh_migration_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "fresh_fail.sqlite3"
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    closed = False
+    sidecars_existed_at_failure = False
 
-    def _failing_migrate(path: Path) -> int:
-        Path(f"{path}-wal").write_bytes(b"dummy-wal")
-        Path(f"{path}-shm").write_bytes(b"dummy-shm")
-        raise RuntimeError("simulated migration failure")
+    class FailingMigrationConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            nonlocal sidecars_existed_at_failure
+            if sql.lstrip().upper().startswith("CREATE TABLE"):
+                if not wal_path.exists():
+                    wal_path.write_bytes(b"dummy-wal")
+                if not shm_path.exists():
+                    shm_path.write_bytes(b"dummy-shm")
+                sidecars_existed_at_failure = wal_path.exists() and shm_path.exists()
+                raise sqlite3.OperationalError("simulated migration failure")
+            return super().execute(sql, parameters)
 
-    monkeypatch.setattr("live_quiz.store.admin._apply_migrations_to_path", _failing_migrate)
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
 
-    with pytest.raises(RuntimeError, match="simulated migration failure"):
+    real_connect = sqlite3.connect
+
+    def fake_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        # Why: Intercept the external sqlite3.connect boundary for db_path rather
+        # than patching private helpers in live_quiz.store.admin.
+        if Path(str(database)) == db_path:
+            kwargs["factory"] = FailingMigrationConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fake_connect)
+
+    with pytest.raises(sqlite3.OperationalError, match="simulated migration failure"):
         provision_db(db_path)
 
+    assert sidecars_existed_at_failure is True
+    assert closed is True
     assert not db_path.exists()
-    assert not Path(f"{db_path}-wal").exists()
-    assert not Path(f"{db_path}-shm").exists()
+    assert not wal_path.exists()
+    assert not shm_path.exists()
 
 
 def test_provision_db_fails_closed_on_schema_less_v1_db(tmp_path: Path) -> None:
