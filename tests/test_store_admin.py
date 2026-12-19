@@ -70,6 +70,60 @@ def test_provision_db_creates_parent_dirs_sets_permissions_and_applies_schema(
     assert status.schema_version == CURRENT_SCHEMA_VERSION
 
 
+def test_provision_db_never_exposes_wide_mode_and_sets_private_parent_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX file modes required")
+
+    observed: list[tuple[str, int, int]] = []
+    real_chmod = os.chmod
+
+    def spy_chmod(
+        path: str | os.PathLike[str] | int,
+        mode: int,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        if not isinstance(path, int):
+            try:
+                pre_mode = stat.S_IMODE(os.stat(path).st_mode)
+                observed.append((str(path), pre_mode, mode))
+            except OSError:
+                pass
+        real_chmod(path, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "chmod", spy_chmod)
+
+    nested_dir = tmp_path / "nested"
+    state_dir = nested_dir / "state"
+    db_path = state_dir / "lms.sqlite3"
+    provision_db(db_path)
+
+    wide = [entry for entry in observed if entry[1] & 0o077]
+    assert wide == [], f"Path observed wider than 0600/0700 before chmod: {wide}"
+    assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_migrate_db_enforces_0600_permissions(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX file modes required")
+
+    db_path = tmp_path / "legacy.sqlite3"
+    _create_db_with_version(db_path, 0)
+    db_path.chmod(0o644)
+
+    migrate_db(db_path)
+
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+
 def test_provision_db_is_idempotent_on_healthy_db(tmp_path: Path) -> None:
     db_path = tmp_path / "lms.sqlite3"
     assert provision_db(db_path) == CURRENT_SCHEMA_VERSION

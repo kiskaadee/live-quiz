@@ -27,6 +27,33 @@ __all__ = [
 
 def _set_db_permissions(db_path: Path, mode: int) -> None:
     if os.name == "posix":
+        for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if path.exists():
+                os.chmod(path, mode)
+
+
+def _ensure_private_dirs(directory: Path, *, mode: int = 0o700) -> None:
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, mode)
+        except FileExistsError:
+            continue
+        if os.name == "posix":
+            os.chmod(path, mode)
+
+
+def _create_private_db_file(db_path: Path, mode: int) -> None:
+    fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode)
+    os.close(fd)
+    if os.name == "posix":
         os.chmod(db_path, mode)
 
 
@@ -46,10 +73,11 @@ def _raise_health_error(status: DbHealthStatus) -> DbHealthError:
 def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
     """Provision a SQLite database at ``db_path`` idempotently and return schema version.
 
-    Creates parent directories and applies initial schema migrations when ``db_path``
-    does not exist. On an existing database, inspects health first and fails closed
-    with ``DbHealthError`` for ``CORRUPT``, ``UNSUPPORTED_SCHEMA``, or
-    ``MISSING_OR_LOCKED`` without overwriting data.
+    Creates missing parent directories with mode ``0o700``, pre-creates the DB
+    file atomically with ``mode`` (default ``0o600``), and applies initial schema
+    migrations when ``db_path`` does not exist. On an existing database, inspects
+    health first and fails closed with ``DbHealthError`` for ``CORRUPT``,
+    ``UNSUPPORTED_SCHEMA``, or ``MISSING_OR_LOCKED`` without overwriting data.
     """
     if db_path.exists():
         status = inspect_db_health(db_path)
@@ -57,6 +85,7 @@ def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
             _set_db_permissions(db_path, mode)
             return CURRENT_SCHEMA_VERSION
         if status.error_code == "MIGRATION_REQUIRED":
+            _set_db_permissions(db_path, mode)
             version = _apply_migrations_to_path(db_path)
             _set_db_permissions(db_path, mode)
             return version
@@ -64,19 +93,30 @@ def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
         # newer-version databases so operators retain forensic/recovery evidence.
         raise _raise_health_error(status)
 
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    version = _apply_migrations_to_path(db_path)
-    _set_db_permissions(db_path, mode)
+    _ensure_private_dirs(db_path.parent, mode=0o700)
+    _create_private_db_file(db_path, mode)
+    try:
+        version = _apply_migrations_to_path(db_path)
+        _set_db_permissions(db_path, mode)
+    except Exception:
+        db_path.unlink(missing_ok=True)
+        raise
     return version
 
 
-def migrate_db(db_path: Path, *, backup_dir: Path | None = None) -> int:
+def migrate_db(
+    db_path: Path,
+    *,
+    backup_dir: Path | None = None,
+    mode: int = 0o600,
+) -> int:
     """Migrate an existing SQLite database to ``CURRENT_SCHEMA_VERSION``.
 
     Inspects database health first and fails closed with ``DbHealthError`` on
     unprovisioned, locked, corrupt, or unsupported-schema databases. When a
     migration is required and ``backup_dir`` is provided, writes a verified
-    pre-migration backup via ``backup_db`` before applying migrations.
+    pre-migration backup via ``backup_db`` before applying migrations. Enforces
+    ``mode`` (default ``0o600``) on the database and WAL sidecars.
     """
     status = inspect_db_health(db_path)
     if status.ok:
@@ -87,10 +127,13 @@ def migrate_db(db_path: Path, *, backup_dir: Path | None = None) -> int:
         raise _raise_health_error(status)
 
     if backup_dir is not None:
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dirs(backup_dir, mode=0o700)
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         backup_name = f"{db_path.stem}-pre-v{CURRENT_SCHEMA_VERSION}-{timestamp}.sqlite3"
         backup_path = backup_dir / backup_name
         backup_db(db_path, backup_path)
 
-    return _apply_migrations_to_path(db_path)
+    _set_db_permissions(db_path, mode)
+    version = _apply_migrations_to_path(db_path)
+    _set_db_permissions(db_path, mode)
+    return version
