@@ -41,12 +41,12 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
    - **OS Isolation Without Live DB Encryption:** Stdlib `sqlite3` is protected at rest on the host by `lmsd`'s `0600` dedicated OS service-user permissions (preventing learner/agent shell access) and host full-disk encryption (LUKS). If off-host backup sync is added later, backup files are encrypted externally (e.g. `age` or `restic`).
    - **Simple Verified Online Backup Pipeline:** Triggered before schema migrations and on schedule via an external systemd `.timer` (never relying solely on an in-process timer). Executed **off the `asyncio` event loop** (worker thread/process) using SQLite's Online Backup API (`conn.backup()`):
      1. Stage backup to a temporary file **on the same filesystem** as the backup destination (preventing cross-mount `EXDEV` rename failures).
-     2. Run `PRAGMA quick_check` against the staged backup.
-     3. `fsync` the staged file, atomically promote via `os.replace()`, and `fsync` the parent directory—discarding staging on failure and never overwriting the last verified backup.
+     2. Run `PRAGMA quick_check` against the staged backup, then switch it to `PRAGMA journal_mode = DELETE` so the promoted file is a self-contained single-file artifact readable without sidecars (including on read-only storage).
+     3. `fsync` the staged file, atomically promote via `os.replace()`, unlink any stale destination `-wal`/`-shm` sidecars, and `fsync` the parent directory—discarding staging on failure and never overwriting the last verified backup. Missing backup and database parent directories are created privately at mode `0700` and DB/sidecar files enforced at `0600`.
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
 - **`DEF-03`:** Optional session idle/disconnect pause-timeout mechanics.
-- **`DEF-04`:** Exact `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and optional read-only JSON export.
+- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#2`–`#4`)*:** `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and read-only JSON export contract are specified in [`docs/learningctl.md`](../learningctl.md) and `schemas/cli/`.
 - **`DEF-05`:** Exact systemd `.timer` backup schedule, retention count, admin migrate/restore commands, and optional external off-host backup encryption/sync (`age`/`restic`).
 
 ## Alternatives Considered

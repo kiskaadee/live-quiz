@@ -27,7 +27,7 @@ Establish immutable coordinated assessment pairs, single-transaction registratio
    - **No In-Place Pair Rewrites:** Registered `(Q, R)` pairs are never modified in place and `lmsd`/`learningctl` provide no mechanical `clone-upgrade` transformation. Replacements require fresh authored, reviewed, co-validated `(Q', R')` pairs under a new `assessment_id` with explicit learner consent. Ordinary DB schema migrations are outside this prohibition.
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
-- **`DEF-01`:** Exact field names and `.schema.json` specs for `questionnaire.json`, `rubric.json`, attempt payloads (including `schema_version` provenance), and `evaluation` payloads (`evaluation.json` schema), plus recursive `extra="forbid"` / `strict=True` negative nesting tests.
+- **`DEF-01` *(Contract & Schemas Implemented)*:** Pydantic v2 contracts (`src/live_quiz/schemas/`), exported JSON Schemas (`schemas/`), and recursive `extra="forbid"` / `strict=True` negative nesting tests are implemented on `main`.
 
 ## Alternatives Considered
 - **Two-Phase `REGISTERING` → `AVAILABLE` / `ABORTED` Tombstones:** Rejected. Unnecessary once `lmsd` validates `(Q, R)` and allocates `assessment_id` atomically inside one `BEGIN IMMEDIATE` transaction.

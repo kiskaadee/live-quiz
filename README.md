@@ -2,7 +2,7 @@
 
 Unified local LMS (`lmsd` + `learningctl` + bundled SPA) and portable AI assessment skills.
 
-> **Status:** Early Alpha. Architecture specs, ADRs, Pydantic v2 contracts, and exported JSON Schemas are implemented on `main`. `lmsd` and `learningctl` are currently placeholder entrypoints; the unified SQLite persistence store is under review in [PR #8](https://github.com/kiskaadee/live-quiz/pull/8).
+> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, and the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)) are implemented on `main`. `lmsd` and `learningctl` entrypoints, the FastAPI loopback server, the offline SPA, and `skills/` are next on the roadmap.
 
 ## Overview
 
@@ -40,6 +40,7 @@ src/live_quiz/
   cli.py            # learningctl entrypoint (placeholder pending DEF-04)
   daemon.py         # lmsd entrypoint (placeholder pending DEF-05)
   schemas/          # Strict Pydantic v2 contracts and JSON Schema export
+  store/            # Unified SQLite store, migrations, health checks, reconcile, backups
 schemas/            # Exported JSON Schemas (assessment contracts + schemas/cli/)
 docs/
   architecture.md           # Full system architecture specification
@@ -53,7 +54,7 @@ AGENTS.md           # Project tracking and engineering contract
 
 ## Development & Verification
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+Requires **Python 3.11+**, [`uv`](https://docs.astral.sh/uv/), and **Linux** (primary target; **WSL2 with systemd** recommended on Windows to preserve POSIX UID isolation, UDS IPC, and systemd units).
 
 ```bash
 # Install dependencies (including dev tools)
