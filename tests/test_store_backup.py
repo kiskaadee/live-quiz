@@ -4,7 +4,6 @@ import asyncio
 import os
 import sqlite3
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -124,25 +123,31 @@ def test_backup_stages_in_dest_parent_and_fsyncs_parent_dir(
         replace_calls.append((Path(src), Path(dst)))
         real_replace(src, dst)
 
-    fsync_fds: list[int] = []
+    fd_info: dict[int, tuple[Path, int]] = {}
+    fsynced_targets: list[tuple[Path, int]] = []
     real_fsync = os.fsync
-
-    def spy_fsync(fd: int) -> None:
-        fsync_fds.append(fd)
-        real_fsync(fd)
-
-    opened_dir_paths: list[Path] = []
     real_open = os.open
+    real_close = os.close
 
     def spy_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
-        p = Path(path)
-        if p == dest_path.parent:
-            opened_dir_paths.append(p)
-        return real_open(path, flags, mode)
+        fd = real_open(path, flags, mode)
+        fd_info[fd] = (Path(path), flags)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        fd_info.pop(fd, None)
+        real_close(fd)
+
+    def spy_fsync(fd: int) -> None:
+        info = fd_info.get(fd)
+        if info is not None:
+            fsynced_targets.append(info)
+        real_fsync(fd)
 
     monkeypatch.setattr(os, "replace", spy_replace)
     monkeypatch.setattr(os, "fsync", spy_fsync)
     monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
 
     backup_db(source_path, dest_path)
 
@@ -152,10 +157,12 @@ def test_backup_stages_in_dest_parent_and_fsyncs_parent_dir(
     assert staged_src.name.endswith(".tmp")
     assert promoted_dst == dest_path
 
-    # Why: At least two fsync calls are required — one for the staged backup file
-    # before atomic rename, and one for dest_path.parent after os.replace.
-    assert len(fsync_fds) >= 2
-    assert dest_path.parent in opened_dir_paths
+    # Why: Exactly two fsyncs are required — one on the staged .tmp file fd
+    # before atomic rename, and one on the O_DIRECTORY parent fd after os.replace.
+    assert len(fsynced_targets) == 2
+    assert fsynced_targets[0][0] == staged_src
+    assert fsynced_targets[1][0] == dest_path.parent
+    assert fsynced_targets[1][1] & getattr(os, "O_DIRECTORY", 0) == getattr(os, "O_DIRECTORY", 0)
     assert _tmp_files_in(dest_path.parent) == []
 
 
@@ -221,7 +228,7 @@ def test_replace_failure_rolls_back_and_preserves_prior_backup(
 
     monkeypatch.setattr(os, "replace", failing_replace)
 
-    with pytest.raises((BackupVerificationError, OSError)):
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
         backup_db(source_path, dest_path)
 
     assert _tmp_files_in(dest_path.parent) == []
@@ -237,41 +244,45 @@ def test_backup_db_async_runs_off_event_loop(
 
     main_thread_id = threading.get_ident()
     fsync_thread_ids: list[int] = []
+    entered_fsync = threading.Event()
+    release_fsync = threading.Event()
     real_fsync = os.fsync
 
-    def slow_fsync(fd: int) -> None:
-        # Why: Blocking synchronously for 50ms inside fsync proves backup_db_async
-        # executes on a worker thread; if it ran on the event loop, the heartbeat
-        # task would be starved and record zero ticks during the backup.
+    def blocking_fsync(fd: int) -> None:
+        # Why: A deterministic Event handshake proves backup_db_async runs on a
+        # worker thread without sleeping or relying on timing thresholds.
         fsync_thread_ids.append(threading.get_ident())
-        time.sleep(0.05)
+        entered_fsync.set()
+        if not release_fsync.wait(timeout=2.0):
+            raise TimeoutError("Timed out waiting for event loop to release worker fsync")
         real_fsync(fd)
 
-    monkeypatch.setattr(os, "fsync", slow_fsync)
+    monkeypatch.setattr(os, "fsync", blocking_fsync)
 
     async def _run() -> tuple[Path, int]:
         heartbeat_ticks = 0
-        done = asyncio.Event()
+        backup_task = asyncio.create_task(backup_db_async(source_path, dest_path))
 
-        async def _heartbeat() -> None:
-            nonlocal heartbeat_ticks
-            while not done.is_set():
-                heartbeat_ticks += 1
-                await asyncio.sleep(0.005)
+        # Wait on the event loop until the worker thread is blocked inside fsync.
+        async def _wait_entered() -> None:
+            while not entered_fsync.is_set():
+                await asyncio.sleep(0.001)
 
-        hb_task = asyncio.create_task(_heartbeat())
-        try:
-            result = await backup_db_async(source_path, dest_path)
-        finally:
-            done.set()
-            await hb_task
+        await asyncio.wait_for(_wait_entered(), timeout=2.0)
+
+        # While the worker is blocked inside fsync, the event loop must stay responsive.
+        heartbeat_ticks += 1
+        await asyncio.sleep(0)
+        release_fsync.set()
+
+        result = await asyncio.wait_for(backup_task, timeout=2.0)
         return result, heartbeat_ticks
 
     returned_path, ticks = asyncio.run(_run())
 
     assert returned_path == dest_path
     assert dest_path.exists()
-    assert ticks >= 3
+    assert ticks >= 1
     assert fsync_thread_ids
     assert all(tid != main_thread_id for tid in fsync_thread_ids)
 
