@@ -11,7 +11,7 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 
 1. **Strict Logical Table Separation & Canonical Purity:**
    - Within the single SQLite DB, logically distinct tables separate:
-     1. **Global Catalog & Immutable Definitions:** Global competencies and learning objectives, workspaces, and immutable registered `(Q, R)` pairs (`AVAILABLE`, with workspace-scoped provenance; [ADR-0011](./0011-immutable-assessments-and-relational-integrity.md)).
+     1. **Global Catalog & Immutable Definitions:** Global competencies and learning objectives, workspaces, and immutable registered `(Q, R)` pairs (row existence in `assessments` encodes `AVAILABLE`, with workspace-scoped provenance; `learningctl` projects the status at the DTO boundary rather than storing a single-value column; [ADR-0011](./0011-immutable-assessments-and-relational-integrity.md)).
      2. **Active & Paused Attempts:** In-progress attempt state, answer drafts/submissions, monotonic active-time scalar (`accumulated_active_ns`), immutable `time_limit_ns`, and a foreign-key reference to the immutable `assessment_id` in the same DB.
      3. **Pre-Consolidation Payloads:** Terminal attempt records (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), `1:1` `evaluation` records bound to `attempt_id`, and lightweight structured debrief checkpoints (never full chat transcripts).
      4. **Canonical Consolidated Ledger:** Finalized `CONSOLIDATED` mastery records derived from assessments, alongside append-only contextual learning observations (`INTRODUCED`, `EXPLORED`, `PRACTICED`) that `tutor` may record independently during regular learning dialogues.
