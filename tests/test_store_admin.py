@@ -4,6 +4,7 @@ import ast
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -152,7 +153,7 @@ def test_provision_db_is_idempotent_on_healthy_db(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_provision_db_refuses_to_overwrite_corrupt_or_future_db(tmp_path: Path) -> None:
+def test_provision_db_refuses_corrupt_db(tmp_path: Path) -> None:
     corrupt_path = tmp_path / "corrupt.sqlite3"
     original_bytes = _create_corrupt_file(corrupt_path)
 
@@ -163,12 +164,42 @@ def test_provision_db_refuses_to_overwrite_corrupt_or_future_db(tmp_path: Path) 
     # operators retain forensic/recovery evidence.
     assert corrupt_path.read_bytes() == original_bytes
 
+
+def test_provision_db_refuses_future_db(tmp_path: Path) -> None:
     future_path = tmp_path / "future.sqlite3"
     _create_db_with_version(future_path, CURRENT_SCHEMA_VERSION + 1)
     with pytest.raises(DbHealthError) as future_exc:
         provision_db(future_path)
     assert future_exc.value.code == "UNSUPPORTED_SCHEMA"
     assert _read_user_version(future_path) == CURRENT_SCHEMA_VERSION + 1
+
+
+def test_provision_db_migrates_existing_v0_db_and_enforces_0600(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v0.sqlite3"
+    _create_db_with_version(db_path, 0)
+    if os.name == "posix":
+        db_path.chmod(0o644)
+
+    version = provision_db(db_path)
+
+    assert version == 1
+    assert inspect_db_health(db_path).ok is True
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT body FROM legacy_notes").fetchone() == ("pre-migration",)
+    finally:
+        conn.close()
+
+
+def test_provision_db_refuses_directory_path(tmp_path: Path) -> None:
+    dir_path = tmp_path / "dir_not_db.sqlite3"
+    dir_path.mkdir()
+
+    with pytest.raises(DbHealthError) as exc_info:
+        provision_db(dir_path)
+    assert exc_info.value.code == "MISSING_OR_LOCKED"
 
 
 def test_provision_db_fails_closed_on_schema_less_v1_db(tmp_path: Path) -> None:
@@ -194,32 +225,73 @@ def test_provision_db_fails_closed_on_schema_less_v1_db(tmp_path: Path) -> None:
         check.close()
 
 
-def test_migrate_db_fails_closed_on_missing_corrupt_locked_or_future_db(
-    tmp_path: Path,
-) -> None:
+def test_migrate_db_fails_closed_on_missing_db(tmp_path: Path) -> None:
     missing_path = tmp_path / "missing.sqlite3"
-    with pytest.raises(DbHealthError) as missing_exc:
+    with pytest.raises(DbHealthError) as exc_info:
         migrate_db(missing_path)
-    assert missing_exc.value.code == "NOT_PROVISIONED"
+    assert exc_info.value.code == "NOT_PROVISIONED"
     assert not missing_path.exists()
 
+
+def test_migrate_db_fails_closed_on_corrupt_db(tmp_path: Path) -> None:
     corrupt_path = tmp_path / "corrupt.sqlite3"
     _create_corrupt_file(corrupt_path)
-    with pytest.raises(DbHealthError) as corrupt_exc:
+    with pytest.raises(DbHealthError) as exc_info:
         migrate_db(corrupt_path)
-    assert corrupt_exc.value.code == "CORRUPT"
+    assert exc_info.value.code == "CORRUPT"
 
+
+def test_migrate_db_fails_closed_on_future_db(tmp_path: Path) -> None:
     future_path = tmp_path / "future.sqlite3"
     _create_db_with_version(future_path, CURRENT_SCHEMA_VERSION + 1)
-    with pytest.raises(DbHealthError) as future_exc:
+    with pytest.raises(DbHealthError) as exc_info:
         migrate_db(future_path)
-    assert future_exc.value.code == "UNSUPPORTED_SCHEMA"
+    assert exc_info.value.code == "UNSUPPORTED_SCHEMA"
 
+
+def test_migrate_db_fails_closed_on_directory_path(tmp_path: Path) -> None:
     dir_path = tmp_path / "dir_not_db.sqlite3"
     dir_path.mkdir()
-    with pytest.raises(DbHealthError) as dir_exc:
+    with pytest.raises(DbHealthError) as exc_info:
         migrate_db(dir_path)
-    assert dir_exc.value.code == "MISSING_OR_LOCKED"
+    assert exc_info.value.code == "MISSING_OR_LOCKED"
+
+
+def test_migrate_db_fails_closed_on_locked_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "locked.sqlite3"
+    _create_db_with_version(db_path, 0)
+    locker = sqlite3.connect(db_path)
+    try:
+        locker.execute("PRAGMA locking_mode = EXCLUSIVE")
+        locker.execute("BEGIN EXCLUSIVE")
+        locker.execute("INSERT INTO legacy_notes (body) VALUES ('held-lock')")
+
+        with pytest.raises(DbHealthError) as exc_info:
+            migrate_db(db_path)
+        assert exc_info.value.code == "MISSING_OR_LOCKED"
+    finally:
+        if locker.in_transaction:
+            locker.rollback()
+        locker.close()
+
+
+def test_migrate_db_upgrades_v0_without_backup_dir(tmp_path: Path) -> None:
+    assert CURRENT_SCHEMA_VERSION == 1
+    db_path = tmp_path / "lms_no_backup.sqlite3"
+    _create_db_with_version(db_path, 0)
+
+    version = migrate_db(db_path)
+
+    assert version == 1
+    status = inspect_db_health(db_path)
+    assert status.ok is True
+    assert status.schema_version == 1
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT body FROM legacy_notes").fetchone() == ("pre-migration",)
+    finally:
+        conn.close()
 
 
 def test_migrate_db_upgrades_v0_and_writes_verified_pre_migration_backup(
@@ -274,48 +346,68 @@ def test_admin_reexports_backup_db_and_inspect_db_health(tmp_path: Path) -> None
 
 
 def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
-    """Verify AC-SVC-05 / AC-SVC-08: cli.py never imports store.admin or sqlite3."""
+    """Verify AC-SVC-05 / AC-SVC-08: cli.py never imports live_quiz.store or sqlite3."""
     cli_path = Path(cli.__file__).resolve()
     tree = ast.parse(cli_path.read_text(encoding="utf-8"), filename=str(cli_path))
 
-    forbidden_modules = {"live_quiz.store.admin", "sqlite3"}
-    forbidden_names = {"provision_db", "migrate_db", "sqlite3", "admin"}
+    forbidden_prefixes = ("live_quiz.store", "sqlite3")
+    forbidden_names = {
+        "provision_db",
+        "migrate_db",
+        "backup_db",
+        "backup_db_async",
+        "inspect_db_health",
+        "open_verified_connection",
+        "sqlite3",
+        "admin",
+    }
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert alias.name not in forbidden_modules, f"Forbidden import: {alias.name}"
-                assert not alias.name.startswith("live_quiz.store.admin")
+                assert not alias.name.startswith(forbidden_prefixes), (
+                    f"Forbidden import: {alias.name}"
+                )
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            assert not module.startswith("live_quiz.store.admin"), (
+            assert not module.startswith(forbidden_prefixes), (
                 f"Forbidden import from: {module}"
             )
-            assert module != "sqlite3"
             for alias in node.names:
                 assert alias.name not in forbidden_names, (
                     f"Forbidden symbol import {alias.name} from {module}"
                 )
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in forbidden_names, (
+                f"Forbidden attribute access: {node.attr}"
+            )
 
 
 def test_learningctl_main_does_not_create_db_or_touch_store_admin(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AC-SVC-05 / AC-SVC-08 at runtime when invoking learningctl."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.delitem(sys.modules, "live_quiz.store.admin", raising=False)
-
-    def _forbid_sqlite_connect(*args: object, **kwargs: object) -> object:
-        raise AssertionError("learningctl must never call sqlite3.connect")
-
-    monkeypatch.setattr(sqlite3, "connect", _forbid_sqlite_connect)
-
-    cli.main()
-
-    assert "live_quiz.store.admin" not in sys.modules
+    """Verify AC-SVC-05 / AC-SVC-08 in a clean subprocess when invoking learningctl."""
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+    }
+    probe = (
+        "import sys; "
+        "from live_quiz import cli; "
+        "cli.main(); "
+        "bad = [m for m in sys.modules if m == 'sqlite3' or m.startswith('live_quiz.store')]; "
+        "assert not bad, f'forbidden modules loaded: {bad}'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert list(tmp_path.rglob("*.sqlite*")) == []
     assert list(tmp_path.rglob("*.db")) == []
