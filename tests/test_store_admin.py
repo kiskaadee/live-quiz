@@ -125,6 +125,27 @@ def test_migrate_db_enforces_0600_permissions(tmp_path: Path) -> None:
             assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
 
 
+def test_migrate_db_enforces_0600_on_already_current_v1_db(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX file modes required")
+
+    db_path = tmp_path / "current_v1.sqlite3"
+    provision_db(db_path)
+    db_path.chmod(0o644)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            sidecar.chmod(0o644)
+
+    assert migrate_db(db_path) == CURRENT_SCHEMA_VERSION
+
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+
 def test_provision_db_is_idempotent_on_healthy_db(tmp_path: Path) -> None:
     db_path = tmp_path / "lms.sqlite3"
     assert provision_db(db_path) == CURRENT_SCHEMA_VERSION
@@ -200,6 +221,46 @@ def test_provision_db_refuses_directory_path(tmp_path: Path) -> None:
     with pytest.raises(DbHealthError) as exc_info:
         provision_db(dir_path)
     assert exc_info.value.code == "MISSING_OR_LOCKED"
+
+
+def test_provision_db_fails_closed_on_unsearchable_parent_dir(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX directory mode 0o000")
+
+    noexec_dir = tmp_path / "noexec"
+    noexec_dir.mkdir()
+    db_path = noexec_dir / "lms.sqlite3"
+    provision_db(db_path)
+
+    noexec_dir.chmod(0o000)
+    try:
+        # Why: An unsearchable parent directory makes db_path.exists() raise
+        # PermissionError; provision_db must fail closed with DbHealthError.
+        with pytest.raises(DbHealthError) as exc_info:
+            provision_db(db_path)
+        assert exc_info.value.code == "MISSING_OR_LOCKED"
+    finally:
+        noexec_dir.chmod(0o700)
+
+
+def test_provision_db_cleans_up_db_and_sidecars_on_fresh_migration_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "fresh_fail.sqlite3"
+
+    def _failing_migrate(path: Path) -> int:
+        Path(f"{path}-wal").write_bytes(b"dummy-wal")
+        Path(f"{path}-shm").write_bytes(b"dummy-shm")
+        raise RuntimeError("simulated migration failure")
+
+    monkeypatch.setattr("live_quiz.store.admin._apply_migrations_to_path", _failing_migrate)
+
+    with pytest.raises(RuntimeError, match="simulated migration failure"):
+        provision_db(db_path)
+
+    assert not db_path.exists()
+    assert not Path(f"{db_path}-wal").exists()
+    assert not Path(f"{db_path}-shm").exists()
 
 
 def test_provision_db_fails_closed_on_schema_less_v1_db(tmp_path: Path) -> None:
@@ -307,6 +368,8 @@ def test_migrate_db_upgrades_v0_and_writes_verified_pre_migration_backup(
     status = inspect_db_health(db_path)
     assert status.ok is True
     assert status.schema_version == CURRENT_SCHEMA_VERSION
+    if os.name == "posix":
+        assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o700
 
     backups = [p for p in backup_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
     assert len(backups) == 1

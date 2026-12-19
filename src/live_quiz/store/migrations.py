@@ -17,15 +17,16 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
 
     Raises ``RuntimeError`` without mutating the database if ``conn`` already has
     an open transaction, and raises ``UnsupportedSchemaVersionError`` (a
-    ``ValueError`` subclass) if ``PRAGMA user_version`` exceeds
-    ``CURRENT_SCHEMA_VERSION``.
+    ``ValueError`` subclass) without mutating the database if ``PRAGMA user_version``
+    exceeds ``CURRENT_SCHEMA_VERSION``.
     """
     if conn.in_transaction:
         raise RuntimeError(
             "apply_migrations() cannot run inside an already-open transaction"
         )
 
-    configure_connection(conn)
+    # Why: Check user_version before configure_connection() so a DELETE-mode
+    # future-version database is never switched to WAL on disk before rejecting it.
     version_row = conn.execute("PRAGMA user_version").fetchone()
     user_version = int(version_row[0]) if version_row is not None else 0
 
@@ -34,6 +35,8 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
             f"Unsupported SQLite schema version {user_version}; "
             f"maximum supported version is {CURRENT_SCHEMA_VERSION}"
         )
+
+    configure_connection(conn)
 
     if user_version == CURRENT_SCHEMA_VERSION:
         return CURRENT_SCHEMA_VERSION

@@ -25,6 +25,24 @@ def _fsync_path(path: Path, *, is_directory: bool = False) -> None:
         os.close(fd)
 
 
+def _ensure_private_dirs(directory: Path, *, mode: int = 0o700) -> None:
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, mode)
+        except FileExistsError:
+            continue
+        if os.name == "posix":
+            os.chmod(path, mode)
+
+
 def _unlink_wal_sidecars(db_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
         Path(f"{db_path}{suffix}").unlink(missing_ok=True)
@@ -45,7 +63,9 @@ def backup_db(
     atomically replaces ``dest_path``, unlinks any stale WAL sidecars, and
     fsyncs ``dest_path.parent``.
     """
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    # Why: Restrict newly created backup parent directories to owner-only access
+    # without altering permissions on pre-existing ancestor directories.
+    _ensure_private_dirs(dest_path.parent, mode=0o700)
     # Why: Stage inside dest_path.parent so os.replace is guaranteed to be on
     # the same filesystem and atomic, never leaving a half-written dest_path.
     fd, tmp_name = tempfile.mkstemp(

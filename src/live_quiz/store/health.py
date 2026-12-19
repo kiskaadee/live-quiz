@@ -71,15 +71,25 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
     ``MISSING_OR_LOCKED``.
     """
     # Why: Check existence and directory status before calling sqlite3.connect so
-    # missing or directory paths fail closed without touching the filesystem.
-    if not db_path.exists():
+    # missing, inaccessible, or directory paths fail closed without touching the filesystem.
+    try:
+        exists = db_path.exists()
+        is_dir = db_path.is_dir() if exists else False
+    except PermissionError as exc:
+        return DbHealthStatus(
+            ok=False,
+            error_code="MISSING_OR_LOCKED",
+            schema_version=None,
+            detail=f"Database path is inaccessible ({db_path}): {exc}",
+        )
+    if not exists:
         return DbHealthStatus(
             ok=False,
             error_code="NOT_PROVISIONED",
             schema_version=None,
             detail=f"Database file does not exist: {db_path}",
         )
-    if db_path.is_dir():
+    if is_dir:
         return DbHealthStatus(
             ok=False,
             error_code="MISSING_OR_LOCKED",

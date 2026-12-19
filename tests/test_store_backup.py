@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -318,3 +319,19 @@ def test_promoted_backup_is_self_contained_non_wal_with_no_stale_sidecars(
     ]
     assert stray_sidecars == []
     assert inspect_db_health(dest_path).ok is True
+
+
+def test_backup_db_creates_missing_parent_dir_at_0700(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX directory modes required")
+
+    source_path = tmp_path / "lms.sqlite3"
+    _create_populated_db(source_path, row_count=3)
+    new_bkp_dir = tmp_path / "new_bkp_dir"
+    nested_dir = new_bkp_dir / "nested"
+    dest_path = nested_dir / "snap.sqlite3"
+
+    backup_db(source_path, dest_path)
+
+    assert stat.S_IMODE(new_bkp_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700

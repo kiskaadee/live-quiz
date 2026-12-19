@@ -156,6 +156,33 @@ def test_apply_migrations_rejects_future_version(tmp_path: Path) -> None:
         future_conn.close()
 
 
+def test_apply_migrations_rejects_v2_delete_mode_db_without_mutating_header(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "future_delete.sqlite3"
+    setup_conn = sqlite3.connect(db_path)
+    try:
+        setup_conn.execute("PRAGMA journal_mode = DELETE")
+        setup_conn.execute("PRAGMA user_version = 2")
+        setup_conn.commit()
+    finally:
+        setup_conn.close()
+
+    assert db_path.read_bytes()[18:20] == b"\x01\x01"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        with pytest.raises(UnsupportedSchemaVersionError) as exc_info:
+            apply_migrations(conn)
+        assert exc_info.value.code == "UNSUPPORTED_SCHEMA_VERSION"
+    finally:
+        conn.close()
+
+    # Why: Rejecting a future schema version must not rewrite SQLite header
+    # write/read format bytes [18:20] from DELETE (0x01,0x01) to WAL (0x02,0x02).
+    assert db_path.read_bytes()[18:20] == b"\x01\x01"
+
+
 def test_apply_migrations_rolls_back_atomically_on_mid_migration_failure(tmp_path: Path) -> None:
     db_path = tmp_path / "rollback.sqlite3"
     conn = sqlite3.connect(db_path)

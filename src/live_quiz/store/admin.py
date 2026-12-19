@@ -7,7 +7,11 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from live_quiz.store.backup import backup_db
+from live_quiz.store.backup import (
+    _ensure_private_dirs,  # pyright: ignore[reportPrivateUsage]
+    _unlink_wal_sidecars,  # pyright: ignore[reportPrivateUsage]
+    backup_db,
+)
 from live_quiz.store.health import (
     DbErrorCode,
     DbHealthError,
@@ -30,24 +34,6 @@ def _set_db_permissions(db_path: Path, mode: int) -> None:
         for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
             if path.exists():
                 os.chmod(path, mode)
-
-
-def _ensure_private_dirs(directory: Path, *, mode: int = 0o700) -> None:
-    missing: list[Path] = []
-    current = directory
-    while not current.exists():
-        missing.append(current)
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    for path in reversed(missing):
-        try:
-            os.mkdir(path, mode)
-        except FileExistsError:
-            continue
-        if os.name == "posix":
-            os.chmod(path, mode)
 
 
 def _create_private_db_file(db_path: Path, mode: int) -> None:
@@ -79,7 +65,14 @@ def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
     health first and fails closed with ``DbHealthError`` for ``CORRUPT``,
     ``UNSUPPORTED_SCHEMA``, or ``MISSING_OR_LOCKED`` without overwriting data.
     """
-    if db_path.exists():
+    try:
+        exists = db_path.exists()
+    except PermissionError as exc:
+        raise DbHealthError(
+            "MISSING_OR_LOCKED",
+            f"Database path is inaccessible ({db_path}): {exc}",
+        ) from exc
+    if exists:
         status = inspect_db_health(db_path)
         if status.ok:
             _set_db_permissions(db_path, mode)
@@ -100,6 +93,7 @@ def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
         _set_db_permissions(db_path, mode)
     except Exception:
         db_path.unlink(missing_ok=True)
+        _unlink_wal_sidecars(db_path)
         raise
     return version
 
@@ -120,7 +114,9 @@ def migrate_db(
     """
     status = inspect_db_health(db_path)
     if status.ok:
-        # Why: Skip creating redundant backups when the schema is already current.
+        # Why: Skip creating redundant backups when the schema is already current,
+        # while still enforcing owner-only permissions on the DB and WAL sidecars.
+        _set_db_permissions(db_path, mode)
         return CURRENT_SCHEMA_VERSION
 
     if status.error_code != "MIGRATION_REQUIRED":

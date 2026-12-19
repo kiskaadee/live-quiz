@@ -181,6 +181,30 @@ def test_readonly_dir_wal_db_fails_closed_as_missing_or_locked_not_corrupt(
     assert restored.error_code is None
 
 
+def test_unsearchable_parent_dir_fails_closed_as_missing_or_locked(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX directory mode 0o000")
+
+    noexec_dir = tmp_path / "noexec"
+    noexec_dir.mkdir()
+    db_path = noexec_dir / "lms.sqlite3"
+    _create_migrated_db(db_path)
+
+    noexec_dir.chmod(0o000)
+    try:
+        # Why: An unsearchable parent directory makes db_path.exists() raise
+        # PermissionError; health inspection must fail closed as MISSING_OR_LOCKED.
+        status = inspect_db_health(db_path)
+        assert status.ok is False
+        assert status.error_code == "MISSING_OR_LOCKED"
+
+        with pytest.raises(DbHealthError) as exc_info:
+            open_verified_connection(db_path)
+        assert exc_info.value.code == "MISSING_OR_LOCKED"
+    finally:
+        noexec_dir.chmod(0o700)
+
+
 def test_corrupted_db_header_fails_closed_without_mutating_file(tmp_path: Path) -> None:
     db_path = tmp_path / "corrupt.sqlite3"
     corrupt_bytes = b"not a valid sqlite3 database header!!\x00\xff\xfe"
