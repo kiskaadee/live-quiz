@@ -171,6 +171,29 @@ def test_provision_db_refuses_to_overwrite_corrupt_or_future_db(tmp_path: Path) 
     assert _read_user_version(future_path) == CURRENT_SCHEMA_VERSION + 1
 
 
+def test_provision_db_fails_closed_on_schema_less_v1_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty_v1.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(DbHealthError) as exc_info:
+        provision_db(db_path)
+    assert exc_info.value.code == "CORRUPT"
+
+    check = sqlite3.connect(db_path)
+    try:
+        tables = check.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchone()
+        assert tables == (0,)
+    finally:
+        check.close()
+
+
 def test_migrate_db_fails_closed_on_missing_corrupt_locked_or_future_db(
     tmp_path: Path,
 ) -> None:

@@ -242,3 +242,39 @@ def test_newer_unsupported_schema_fails_closed_without_mutation(tmp_path: Path) 
     assert exc_info.value.code == "UNSUPPORTED_SCHEMA"
 
     assert _read_user_version(db_path) == 99
+
+
+def test_schema_less_db_stamped_v1_fails_closed_as_corrupt(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty_v1.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    status = inspect_db_health(db_path)
+    assert status.ok is False
+    assert status.error_code == "CORRUPT"
+    assert status.schema_version == 1
+    assert "missing required tables" in status.detail
+
+    with pytest.raises(DbHealthError) as exc_info:
+        open_verified_connection(db_path)
+    assert exc_info.value.code == "CORRUPT"
+
+
+def test_v1_db_missing_single_required_table_fails_closed_as_corrupt(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing_table.sqlite3"
+    _create_migrated_db(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TABLE observations")
+        conn.commit()
+    finally:
+        conn.close()
+
+    status = inspect_db_health(db_path)
+    assert status.ok is False
+    assert status.error_code == "CORRUPT"
+    assert "observations" in status.detail

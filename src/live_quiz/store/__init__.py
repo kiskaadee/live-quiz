@@ -23,6 +23,7 @@ from live_quiz.store.reconcile import reconcile_startup_attempts
 from live_quiz.store.schema import (
     CURRENT_SCHEMA_VERSION,
     SCHEMA_V1_STATEMENTS,
+    SCHEMA_V1_TABLES,
     configure_connection,
 )
 
@@ -33,6 +34,7 @@ __all__ = [
     "DbHealthError",
     "DbHealthStatus",
     "SCHEMA_V1_STATEMENTS",
+    "SCHEMA_V1_TABLES",
     "apply_migrations",
     "backup_db",
     "backup_db_async",

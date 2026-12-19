@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from live_quiz.store.schema import CURRENT_SCHEMA_VERSION, configure_connection
+from live_quiz.store.schema import CURRENT_SCHEMA_VERSION, SCHEMA_V1_TABLES, configure_connection
 
 DbErrorCode = Literal[
     "NOT_PROVISIONED",
@@ -61,8 +61,9 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
     """Inspect a SQLite database without mutating schema/data or creating missing DB files.
 
     Verifies existence, file type, readability, lock availability, structural
-    integrity (``PRAGMA quick_check``), and ``PRAGMA user_version`` against
-    ``CURRENT_SCHEMA_VERSION``.
+    integrity (``PRAGMA quick_check``), ``PRAGMA user_version`` against
+    ``CURRENT_SCHEMA_VERSION``, and presence of all expected v1 application
+    tables in ``sqlite_master`` when the schema version matches.
 
     Note: Opening a WAL-mode database with ``?mode=ro`` still requires SQLite
     to access or create ``-shm``/``-wal`` sidecars when absent, so a healthy WAL
@@ -91,6 +92,7 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
     # Note that WAL-mode databases may still require -shm/-wal sidecar access.
     ro_uri = f"file:{quote(os.fspath(db_path), safe='/')}?mode=ro"
     conn: sqlite3.Connection | None = None
+    present_tables: set[str] | None = None
     try:
         conn = sqlite3.connect(ro_uri, uri=True, timeout=0.05)
         quick_check_rows = conn.execute("PRAGMA quick_check").fetchall()
@@ -104,6 +106,11 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
 
         version_row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(version_row[0]) if version_row is not None else 0
+        if user_version == CURRENT_SCHEMA_VERSION:
+            table_rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            present_tables = {str(row[0]) for row in table_rows}
     except sqlite3.OperationalError as exc:
         # Why: OperationalError is a DatabaseError subclass; inspect its SQLite
         # primary result code and message first so lock contention and read/open
@@ -155,6 +162,18 @@ def inspect_db_health(db_path: Path) -> DbHealthStatus:
             detail=(
                 f"Database schema version {user_version} exceeds supported "
                 f"version {CURRENT_SCHEMA_VERSION}"
+            ),
+        )
+
+    missing_tables = sorted(SCHEMA_V1_TABLES - (present_tables or set()))
+    if missing_tables:
+        return DbHealthStatus(
+            ok=False,
+            error_code="CORRUPT",
+            schema_version=user_version,
+            detail=(
+                f"Database at schema version {user_version} is missing required tables: "
+                f"{', '.join(missing_tables)}"
             ),
         )
 

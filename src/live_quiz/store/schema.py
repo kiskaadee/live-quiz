@@ -6,6 +6,25 @@ import sqlite3
 
 CURRENT_SCHEMA_VERSION: int = 1
 
+SCHEMA_V1_TABLES: frozenset[str] = frozenset(
+    {
+        "competencies",
+        "objectives",
+        "competency_objectives",
+        "workspaces",
+        "assessments",
+        "assessment_objectives",
+        "attempts",
+        "attempt_responses",
+        "evaluations",
+        "debrief_checkpoints",
+        "interactions",
+        "consolidated_interactions",
+        "consolidated_objective_evidence",
+        "observations",
+    }
+)
+
 
 def configure_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Configure SQLite connection pragmas for lmsd persistence.
