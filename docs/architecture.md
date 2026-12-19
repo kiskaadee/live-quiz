@@ -135,7 +135,7 @@ Per [ADR-0012](./decisions/0012-unified-sqlite-persistence-and-lifecycle.md), `l
 4. **Canonical Consolidated Ledger & Contextual Observations:** Finalized `CONSOLIDATED` mastery records derived from assessments, plus append-only contextual observations (`INTRODUCED`, `EXPLORED`, `PRACTICED`) that `tutor` may record via `learningctl` independently of quiz attempts during regular learning dialogues. Mastery queries read exclusively from these `CONSOLIDATED` records.
 
 ### 6.1 Lifecycle & State Model
-- **Assessment State:** Registered assessments are immutable; `AVAILABLE` is their sole active state once atomically committed.
+- **Assessment State:** Registered assessments are immutable; `AVAILABLE` is their sole active state once atomically committed (encoded by row existence in `assessments` with no single-value `status` column in v1; `learningctl` projects `AVAILABLE` at the DTO boundary).
 - **Attempt State (`attempt_id`):**
   - `ACTIVE → PAUSED`: Explicit learner pause, `lmsd` crash/reboot startup reconciliation, or optional idle/disconnect timeout (`DEF-03`); immediately invalidates the session token.
   - `PAUSED → ACTIVE`: Explicit learner resume via `learningctl`, minting a fresh single-use session capability token.

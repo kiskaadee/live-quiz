@@ -76,6 +76,8 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """,
     # Why: UNIQUE(assessment_id, workspace_id) enables composite FKs in attempts and
     # consolidated_interactions to enforce cross-table workspace alignment.
+    # Because two-phase registration was eliminated (ADR-0011), row existence in
+    # assessments encodes AVAILABLE; no single-value status column is stored in v1.
     """
     CREATE TABLE IF NOT EXISTS assessments (
         assessment_id TEXT PRIMARY KEY,
