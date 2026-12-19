@@ -36,6 +36,7 @@ def _read_user_version(db_path: Path) -> int:
 
 
 def test_healthy_migrated_db_passes_health_check_and_opens_connection(tmp_path: Path) -> None:
+    assert CURRENT_SCHEMA_VERSION == 1
     db_path = tmp_path / "lms.sqlite3"
     _create_migrated_db(db_path)
 
@@ -43,7 +44,7 @@ def test_healthy_migrated_db_passes_health_check_and_opens_connection(tmp_path: 
     assert isinstance(status, DbHealthStatus)
     assert status.ok is True
     assert status.error_code is None
-    assert status.schema_version == CURRENT_SCHEMA_VERSION
+    assert status.schema_version == 1
     assert status.detail
 
     conn = open_verified_connection(db_path)
@@ -222,11 +223,14 @@ def test_outdated_schema_fails_closed_without_auto_migration(tmp_path: Path) -> 
     assert _read_user_version(db_path) == 0
 
 
-def test_newer_unsupported_schema_fails_closed_without_mutation(tmp_path: Path) -> None:
-    db_path = tmp_path / "future.sqlite3"
+@pytest.mark.parametrize("future_version", [2, 99])
+def test_newer_unsupported_schema_fails_closed_without_mutation(
+    tmp_path: Path, future_version: int
+) -> None:
+    db_path = tmp_path / f"future_v{future_version}.sqlite3"
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("PRAGMA user_version = 99")
+        conn.execute(f"PRAGMA user_version = {future_version}")
         conn.commit()
     finally:
         conn.close()
@@ -234,14 +238,14 @@ def test_newer_unsupported_schema_fails_closed_without_mutation(tmp_path: Path) 
     status = inspect_db_health(db_path)
     assert status.ok is False
     assert status.error_code == "UNSUPPORTED_SCHEMA"
-    assert status.schema_version == 99
+    assert status.schema_version == future_version
     assert status.detail
 
     with pytest.raises(DbHealthError) as exc_info:
         open_verified_connection(db_path)
     assert exc_info.value.code == "UNSUPPORTED_SCHEMA"
 
-    assert _read_user_version(db_path) == 99
+    assert _read_user_version(db_path) == future_version
 
 
 def test_schema_less_db_stamped_v1_fails_closed_as_corrupt(tmp_path: Path) -> None:
