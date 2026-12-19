@@ -6,25 +6,18 @@ from pathlib import Path
 
 import pytest
 
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.store.migrations import apply_migrations
-from live_quiz.store.schema import CURRENT_SCHEMA_VERSION, configure_connection
+from live_quiz.store.schema import CURRENT_SCHEMA_VERSION, SCHEMA_V1_TABLES, configure_connection
 
-EXPECTED_TABLES: frozenset[str] = frozenset(
+EXPECTED_TABLES: frozenset[str] = SCHEMA_V1_TABLES
+EXPECTED_INDEXES: frozenset[str] = frozenset(
     {
-        "competencies",
-        "objectives",
-        "competency_objectives",
-        "workspaces",
-        "assessments",
-        "assessment_objectives",
-        "attempts",
-        "attempt_responses",
-        "evaluations",
-        "debrief_checkpoints",
-        "interactions",
-        "consolidated_interactions",
-        "consolidated_objective_evidence",
-        "observations",
+        "idx_assessments_workspace",
+        "idx_attempts_workspace_status",
+        "idx_interactions_disposition",
+        "idx_observations_workspace_obj",
+        "idx_attempts_single_active",
     }
 )
 
@@ -32,6 +25,13 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
 def _table_names(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _index_names(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
     ).fetchall()
     return {str(row[0]) for row in rows}
 
@@ -97,18 +97,21 @@ def test_apply_migrations_sets_user_version_tables_and_pragmas(tmp_path: Path) -
         configure_connection(conn)
         fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
         jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+        bt_row = conn.execute("PRAGMA busy_timeout").fetchone()
         assert fk_row is not None and int(fk_row[0]) == 1
         assert jm_row is not None and str(jm_row[0]).lower() == "wal"
+        assert bt_row is not None and int(bt_row[0]) == 5000
 
         version = apply_migrations(conn)
         assert version == CURRENT_SCHEMA_VERSION
         assert _user_version(conn) == CURRENT_SCHEMA_VERSION
-        assert EXPECTED_TABLES.issubset(_table_names(conn))
+        assert _table_names(conn) == EXPECTED_TABLES
+        assert _index_names(conn) == EXPECTED_INDEXES
     finally:
         conn.close()
 
 
-def test_apply_migrations_is_idempotent_and_rejects_future_version(tmp_path: Path) -> None:
+def test_apply_migrations_is_idempotent(tmp_path: Path) -> None:
     db_path = tmp_path / "lms.sqlite3"
     conn = sqlite3.connect(db_path)
     try:
@@ -132,6 +135,8 @@ def test_apply_migrations_is_idempotent_and_rejects_future_version(tmp_path: Pat
     finally:
         conn.close()
 
+
+def test_apply_migrations_rejects_future_version(tmp_path: Path) -> None:
     future_db = tmp_path / "future.sqlite3"
     future_conn = sqlite3.connect(future_db)
     try:
@@ -140,14 +145,43 @@ def test_apply_migrations_is_idempotent_and_rejects_future_version(tmp_path: Pat
         future_conn.execute(f"PRAGMA user_version = {future_version}")
         future_conn.commit()
 
-        with pytest.raises((ValueError, RuntimeError)):
+        with pytest.raises(UnsupportedSchemaVersionError) as exc_info:
             apply_migrations(future_conn)
+        assert exc_info.value.code == "UNSUPPORTED_SCHEMA_VERSION"
 
         # Why: Unsupported future schema versions must fail without mutating user_version or tables.
         assert _user_version(future_conn) == future_version
         assert _table_names(future_conn) == set()
     finally:
         future_conn.close()
+
+
+def test_apply_migrations_rolls_back_atomically_on_mid_migration_failure(tmp_path: Path) -> None:
+    db_path = tmp_path / "rollback.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        def _deny_attempts_table(
+            action: int,
+            arg1: str | None,
+            arg2: str | None,
+            db_name: str | None,
+            trigger: str | None,
+        ) -> int:
+            if action == sqlite3.SQLITE_CREATE_TABLE and arg1 == "attempts":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(_deny_attempts_table)
+        with pytest.raises(sqlite3.DatabaseError):
+            apply_migrations(conn)
+        conn.set_authorizer(None)
+
+        # Why: Earlier CREATE TABLE statements executed before 'attempts' must be
+        # rolled back along with user_version (proving executescript() is not used).
+        assert _user_version(conn) == 0
+        assert _table_names(conn) == set()
+    finally:
+        conn.close()
 
 
 def test_partial_unique_index_forbids_multiple_active_attempts(
@@ -293,6 +327,137 @@ def test_foreign_keys_block_orphan_rows(migrated_conn: sqlite3.Connection) -> No
         )
 
 
+def test_composite_foreign_keys_reject_cross_workspace_and_cross_assessment_links(
+    migrated_conn: sqlite3.Connection,
+) -> None:
+    now = "2026-12-15T00:00:00Z"
+    migrated_conn.executemany(
+        "INSERT INTO workspaces (workspace_id, root_path, label, created_at) VALUES (?, ?, ?, ?)",
+        [
+            ("ws-1", "/tmp/ws-1", "Workspace 1", now),
+            ("ws-2", "/tmp/ws-2", "Workspace 2", now),
+        ],
+    )
+    migrated_conn.executemany(
+        """
+        INSERT INTO assessments (
+            assessment_id, workspace_id, schema_version,
+            questionnaire_json, rubric_json, questionnaire_sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("asmt-ws1", "ws-1", 1, "{}", "{}", None, now),
+            ("asmt-ws2", "ws-2", 1, "{}", "{}", None, now),
+        ],
+    )
+    migrated_conn.executemany(
+        """
+        INSERT INTO attempts (
+            attempt_id, assessment_id, workspace_id, schema_version,
+            status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+            created_at, updated_at, terminated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("att-1", "asmt-ws1", "ws-1", 1, "COMPLETED", 0, None, 0, now, now, now),
+            ("att-2", "asmt-ws2", "ws-2", 1, "COMPLETED", 0, None, 0, now, now, now),
+        ],
+    )
+    migrated_conn.executemany(
+        """
+        INSERT INTO evaluations (
+            evaluation_id, attempt_id, assessment_id, evaluation_json, created_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            ("eval-1", "att-1", "asmt-ws1", "{}", now),
+            ("eval-2", "att-2", "asmt-ws2", "{}", now),
+        ],
+    )
+    migrated_conn.executemany(
+        """
+        INSERT INTO interactions (
+            interaction_id, attempt_id, disposition, deferred_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("int-1", "att-1", "CONSOLIDATED", None, now, now),
+            ("int-2", "att-2", "CONSOLIDATED", None, now, now),
+        ],
+    )
+
+    # All IDs exist individually, but (asmt-ws1, ws-2) crosses workspaces.
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO attempts (
+                attempt_id, assessment_id, workspace_id, schema_version,
+                status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+                created_at, updated_at, terminated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("att-cross-ws", "asmt-ws1", "ws-2", 1, "PAUSED", 0, None, 0, now, now, None),
+        )
+
+    # All IDs exist individually, but (att-2, asmt-ws1) crosses assessments.
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO evaluations (
+                evaluation_id, attempt_id, assessment_id, evaluation_json, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            ("eval-cross-asmt", "att-2", "asmt-ws1", "{}", now),
+        )
+
+    # consolidated_interactions: mismatched (interaction_id, attempt_id).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO consolidated_interactions (
+                consolidation_id, interaction_id, attempt_id,
+                assessment_id, workspace_id, evaluation_id, consolidated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("cons-bad-int", "int-1", "att-2", "asmt-ws2", "ws-2", "eval-2", now),
+        )
+
+    # consolidated_interactions: mismatched (attempt_id, assessment_id, workspace_id).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO consolidated_interactions (
+                consolidation_id, interaction_id, attempt_id,
+                assessment_id, workspace_id, evaluation_id, consolidated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("cons-bad-ws", "int-1", "att-1", "asmt-ws1", "ws-2", "eval-1", now),
+        )
+
+    # consolidated_interactions: mismatched (evaluation_id, attempt_id, assessment_id).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO consolidated_interactions (
+                consolidation_id, interaction_id, attempt_id,
+                assessment_id, workspace_id, evaluation_id, consolidated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("cons-bad-eval", "int-1", "att-1", "asmt-ws1", "ws-1", "eval-2", now),
+        )
+
+    # Positive control: coherent 4-way link succeeds.
+    migrated_conn.execute(
+        """
+        INSERT INTO consolidated_interactions (
+            consolidation_id, interaction_id, attempt_id,
+            assessment_id, workspace_id, evaluation_id, consolidated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("cons-ok", "int-1", "att-1", "asmt-ws1", "ws-1", "eval-1", now),
+    )
+
+
 def test_unique_attempt_id_enforces_consolidation_idempotency(
     migrated_conn: sqlite3.Connection,
 ) -> None:
@@ -419,6 +584,67 @@ def test_check_constraints_reject_invalid_enums_and_negative_durations(
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             ("obs-bad", "ws-1", "obj-1", "MASTERED", None, now),
+        )
+
+    # Boundary: assessments.schema_version must be >= 1 (0 rejected; 1 accepted in seed).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO assessments (
+                assessment_id, workspace_id, schema_version,
+                questionnaire_json, rubric_json, questionnaire_sha256, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("asmt-v0", "ws-1", 0, "{}", "{}", None, now),
+        )
+
+    # Boundary: attempts.schema_version must be >= 1 (0 rejected; 1 accepted in seed).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO attempts (
+                attempt_id, assessment_id, workspace_id, schema_version,
+                status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+                created_at, updated_at, terminated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("att-v0", "asmt-1", "ws-1", 0, "PAUSED", 0, None, 0, now, now, None),
+        )
+
+    # Boundary: attempts.time_limit_ns must be NULL or > 0 (0 rejected, 1 accepted).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO attempts (
+                attempt_id, assessment_id, workspace_id, schema_version,
+                status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+                created_at, updated_at, terminated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("att-limit-0", "asmt-1", "ws-1", 1, "PAUSED", 0, 0, 0, now, now, None),
+        )
+    migrated_conn.execute(
+        """
+        INSERT INTO attempts (
+            attempt_id, assessment_id, workspace_id, schema_version,
+            status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+            created_at, updated_at, terminated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("att-limit-1", "asmt-1", "ws-1", 1, "PAUSED", 0, 1, 0, now, now, None),
+    )
+
+    # Boundary: attempts.wall_clock_duration_ns must be >= 0 (-1 rejected; 0 accepted in seed).
+    with pytest.raises(sqlite3.IntegrityError):
+        migrated_conn.execute(
+            """
+            INSERT INTO attempts (
+                attempt_id, assessment_id, workspace_id, schema_version,
+                status, accumulated_active_ns, time_limit_ns, wall_clock_duration_ns,
+                created_at, updated_at, terminated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("att-neg-wall", "asmt-1", "ws-1", 1, "PAUSED", 0, None, -1, now, now, None),
         )
 
 
