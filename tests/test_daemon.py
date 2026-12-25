@@ -1,0 +1,259 @@
+"""Red TDD tests for live_quiz.daemon (lmsd CLI, fail-closed startup, reconciliation, IPC)."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from live_quiz.daemon import DaemonConfig, LmsdDaemon, build_parser, main
+from live_quiz.ipc import send_request
+from live_quiz.schemas.cli_contracts import exit_code_for_error
+from live_quiz.store.migrations import apply_migrations
+
+
+def _create_migrated_db(db_path: Path) -> None:
+    """Provision and migrate a file-backed SQLite database to the current schema version."""
+    conn = sqlite3.connect(db_path)
+    try:
+        apply_migrations(conn)
+    finally:
+        conn.close()
+
+
+def _create_v0_db(db_path: Path) -> None:
+    """Create a SQLite database at user_version = 0 to trigger MIGRATION_REQUIRED."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version = 0")
+        conn.execute("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _read_user_version(db_path: Path) -> int:
+    """Read PRAGMA user_version from a SQLite database without modifying it."""
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        assert row is not None
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def _seed_stale_active_attempt(db_path: Path, *, accumulated_active_ns: int = 42_000_000) -> str:
+    """Insert a workspace, assessment, and stale ACTIVE attempt; return attempt_id."""
+    now = "2026-12-25T12:00:00Z"
+    attempt_id = "att-stale-001"
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO workspaces (workspace_id, root_path, label, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("ws-seed", "/tmp/ws-seed", "seed", now),
+            )
+            conn.execute(
+                "INSERT INTO assessments ("
+                "assessment_id, workspace_id, schema_version, questionnaire_json, "
+                "rubric_json, questionnaire_sha256, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("asmt-seed", "ws-seed", 1, "{}", "{}", None, now),
+            )
+            conn.execute(
+                "INSERT INTO attempts ("
+                "attempt_id, assessment_id, workspace_id, schema_version, status, "
+                "accumulated_active_ns, time_limit_ns, wall_clock_duration_ns, "
+                "created_at, updated_at, terminated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    attempt_id,
+                    "asmt-seed",
+                    "ws-seed",
+                    1,
+                    "ACTIVE",
+                    accumulated_active_ns,
+                    600_000_000_000,
+                    accumulated_active_ns,
+                    now,
+                    now,
+                    None,
+                ),
+            )
+    finally:
+        conn.close()
+    return attempt_id
+
+
+def test_build_parser_parses_all_daemon_flags(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "--db-path",
+            str(db_path),
+            "--socket-path",
+            str(socket_path),
+            "--http-host",
+            "::1",
+            "--http-port",
+            "8765",
+            "--checkpoint-interval-ms",
+            "250",
+        ]
+    )
+
+    assert Path(args.db_path) == db_path
+    assert Path(args.socket_path) == socket_path
+    assert args.http_host == "::1"
+    assert args.http_port == 8765
+    assert args.checkpoint_interval_ms == 250
+
+
+def test_main_rejects_non_loopback_http_host_with_exit_code_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+
+    exit_code = main(
+        [
+            "--db-path",
+            str(db_path),
+            "--socket-path",
+            str(socket_path),
+            "--http-host",
+            "0.0.0.0",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.err.strip()
+    assert not db_path.exists()
+    assert not socket_path.exists()
+
+
+def test_main_fails_closed_on_missing_db_without_creating_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "missing" / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+
+    exit_code = main(
+        [
+            "--db-path",
+            str(db_path),
+            "--socket-path",
+            str(socket_path),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == exit_code_for_error("NOT_PROVISIONED")
+    assert exit_code == 10
+    assert captured.err.strip()
+    assert not db_path.exists()
+    assert not db_path.parent.exists()
+    assert not socket_path.exists()
+
+
+def test_main_fails_closed_on_v0_db_without_auto_migrating(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "legacy.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_v0_db(db_path)
+
+    exit_code = main(
+        [
+            "--db-path",
+            str(db_path),
+            "--socket-path",
+            str(socket_path),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == exit_code_for_error("MIGRATION_REQUIRED")
+    assert exit_code == 13
+    assert captured.err.strip()
+    assert _read_user_version(db_path) == 0
+    assert not socket_path.exists()
+
+
+def test_daemon_start_reconciles_active_attempt_and_serves_ipc(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+    attempt_id = _seed_stale_active_attempt(db_path, accumulated_active_ns=123_456_789)
+
+    config = DaemonConfig(db_path=db_path, socket_path=socket_path)
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        await daemon.start()
+        try:
+            assert socket_path.exists()
+
+            # Verify startup reconciled the stale ACTIVE attempt to PAUSED, preserving time.
+            status = await asyncio.to_thread(send_request, socket_path, "status", {"all": True})
+            assert status["active_attempt"] is None
+            paused = [
+                item for item in status["paused_attempts"] if item["attempt_id"] == attempt_id
+            ]
+            assert len(paused) == 1
+            assert paused[0]["accumulated_active_ns"] == 123_456_789
+
+            # Verify live IPC mutations round-trip through CoreService.
+            ws = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "workspace.init",
+                {"root_path": "/tmp/ws-live", "name": "live"},
+            )
+            assert ws["created"] is True
+            assert ws["workspace_id"].startswith("ws-")
+
+            comp = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "catalog.add_competency",
+                {"title": "HTTP Semantics", "description": "Understands status codes."},
+            )
+            assert comp["competency_id"].startswith("comp-")
+            assert comp["title"] == "HTTP Semantics"
+        finally:
+            await daemon.stop()
+
+    asyncio.run(scenario())
+
+
+def test_daemon_stop_unlinks_socket_and_is_idempotent(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    daemon = LmsdDaemon(DaemonConfig(db_path=db_path, socket_path=socket_path))
+
+    async def scenario() -> None:
+        # Calling stop() before start() should be a safe no-op.
+        await daemon.stop()
+
+        await daemon.start()
+        assert socket_path.exists()
+
+        await daemon.stop()
+        assert not socket_path.exists()
+
+        # Calling stop() a second time must remain idempotent.
+        await daemon.stop()
+        assert not socket_path.exists()
+
+    asyncio.run(scenario())
