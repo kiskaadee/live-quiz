@@ -224,6 +224,19 @@ class Rubric(StrictBaseModel):
         return self
 
 
+def validate_rubric(raw: Any) -> Rubric:
+    """Validate a rubric payload, failing closed on bad schema_version."""
+    if not isinstance(raw, Mapping):
+        return Rubric.model_validate(raw)
+    mapping = cast(Mapping[str, Any], raw)
+    version: Any = mapping.get("schema_version")
+    if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
+        raise UnsupportedSchemaVersionError(
+            f"UNSUPPORTED_SCHEMA_VERSION: expected {SUPPORTED_SCHEMA_VERSION}, got {version!r}"
+        )
+    return Rubric.model_validate(mapping)
+
+
 def validate_pair(questionnaire: Questionnaire, rubric: Rubric) -> None:
     """Verify per-question objective alignment and complete question coverage for (Q, R)."""
     question_objectives = {q.id: set(q.objectives) for q in questionnaire.questions}

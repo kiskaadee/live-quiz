@@ -48,6 +48,7 @@ from live_quiz.schemas.contracts import (
     evaluations_equal,
     validate_pair,
     validate_questionnaire,
+    validate_rubric,
 )
 from live_quiz.schemas.export import SCHEMA_MODELS, export_json_schemas, write_json_schemas
 
@@ -96,6 +97,7 @@ __all__ = [
     "export_json_schemas",
     "validate_pair",
     "validate_questionnaire",
+    "validate_rubric",
     "validate_workspace_marker",
     "write_json_schemas",
 ]

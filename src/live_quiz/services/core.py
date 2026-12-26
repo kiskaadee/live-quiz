@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.ipc.protocol import IpcRequest
-from live_quiz.schemas.base import SUPPORTED_SCHEMA_VERSION, UnsupportedSchemaVersionError
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.cli_contracts import (
     ActiveAttemptSummary,
     InteractionDisposition,
@@ -25,10 +25,10 @@ from live_quiz.schemas.cli_contracts import (
     StatusPayload,
 )
 from live_quiz.schemas.contracts import (
-    Rubric,
     audit_fingerprint,
     validate_pair,
     validate_questionnaire,
+    validate_rubric,
 )
 from live_quiz.store import queries
 
@@ -177,21 +177,30 @@ class CoreService:
 
         if existing_workspace_id is not None:
             existing = self._require_workspace(existing_workspace_id)
+            if existing["root_path"] != root_path:
+                raise IpcDomainError(
+                    code="UNREGISTERED_WORKSPACE_MARKER",
+                    message=(
+                        f"Workspace marker references '{existing_workspace_id}' registered at "
+                        f"'{existing['root_path']}', not '{root_path}'. Remove the stale "
+                        ".learning-workspace file and run `learningctl init` to register a new "
+                        "workspace here."
+                    ),
+                    details={
+                        "workspace_id": existing["workspace_id"],
+                        "registered_root_path": existing["root_path"],
+                        "current_root_path": root_path,
+                        "resolution": (
+                            "Remove the stale .learning-workspace file and run "
+                            "`learningctl init` to register a new workspace for this directory."
+                        ),
+                    },
+                )
             return {
                 "workspace_id": existing["workspace_id"],
                 "root_path": existing["root_path"],
                 "name": existing["label"],
                 "created_at": existing["created_at"],
-                "created": False,
-            }
-
-        existing_by_path = queries.get_workspace_by_root_path(self._conn, root_path)
-        if existing_by_path is not None:
-            return {
-                "workspace_id": existing_by_path["workspace_id"],
-                "root_path": existing_by_path["root_path"],
-                "name": existing_by_path["label"],
-                "created_at": existing_by_path["created_at"],
                 "created": False,
             }
 
@@ -203,6 +212,15 @@ class CoreService:
         workspace_id = _new_id("ws")
         created_at = self._clock()
         with _write_transaction(self._conn):
+            existing_by_path = queries.get_workspace_by_root_path(self._conn, root_path)
+            if existing_by_path is not None:
+                return {
+                    "workspace_id": existing_by_path["workspace_id"],
+                    "root_path": existing_by_path["root_path"],
+                    "name": existing_by_path["label"],
+                    "created_at": existing_by_path["created_at"],
+                    "created": False,
+                }
             queries.insert_workspace(
                 self._conn,
                 workspace_id=workspace_id,
@@ -275,7 +293,7 @@ class CoreService:
 
     def _catalog_add_competency(self, params: dict[str, Any]) -> dict[str, Any]:
         title = _require_non_empty_str(params, "title")
-        description = _require_non_empty_str(params, "description")
+        description = _optional_str(params, "description") or ""
         competency_id = _new_id("comp")
         created_at = self._clock()
         with _write_transaction(self._conn):
@@ -399,18 +417,10 @@ class CoreService:
         except ValidationError as exc:
             raise IpcDomainError("VALIDATION_ERROR", str(exc)) from exc
 
-        if isinstance(raw_rubric, Mapping):
-            rubric_mapping = cast(Mapping[str, Any], raw_rubric)
-            version: Any = rubric_mapping.get("schema_version")
-            if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
-                raise IpcDomainError(
-                    "UNSUPPORTED_SCHEMA_VERSION",
-                    f"UNSUPPORTED_SCHEMA_VERSION: expected {SUPPORTED_SCHEMA_VERSION}, "
-                    f"got {version!r}",
-                )
-
         try:
-            rubric = Rubric.model_validate(raw_rubric)
+            rubric = validate_rubric(raw_rubric)
+        except UnsupportedSchemaVersionError as exc:
+            raise IpcDomainError("UNSUPPORTED_SCHEMA_VERSION", str(exc)) from exc
         except ValidationError as exc:
             raise IpcDomainError("VALIDATION_ERROR", str(exc)) from exc
 

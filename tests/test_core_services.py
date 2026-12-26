@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.ipc.protocol import IpcRequest
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.cli_contracts import StatusPayload
-from live_quiz.schemas.contracts import audit_fingerprint, validate_questionnaire
+from live_quiz.schemas.contracts import Rubric, audit_fingerprint, validate_questionnaire
 from live_quiz.services.core import CoreService
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import configure_connection
@@ -271,6 +273,37 @@ def test_workspace_init_unknown_existing_id_raises_unregistered_marker(
     assert exc_info.value.exit_code == 4
 
 
+def test_workspace_init_mismatched_existing_id_root_path_fails_closed(
+    service: CoreService,
+) -> None:
+    first = _init_workspace(service, root_path="/study/original", name="original")
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(
+            _make_request(
+                "workspace.init",
+                {
+                    "root_path": "/study/copied",
+                    "name": "copied",
+                    "existing_workspace_id": first["workspace_id"],
+                },
+            )
+        )
+
+    err = exc_info.value
+    assert err.code == "UNREGISTERED_WORKSPACE_MARKER"
+    assert err.exit_code == 4
+    msg_lower = err.message.lower()
+    assert "stale" in msg_lower or "marker" in msg_lower
+    assert ".learning-workspace" in err.message
+    assert "learningctl init" in err.message
+    assert err.details is not None
+    assert err.details["workspace_id"] == first["workspace_id"]
+    assert err.details["registered_root_path"] == "/study/original"
+    assert err.details["current_root_path"] == "/study/copied"
+    assert isinstance(err.details["resolution"], str) and err.details["resolution"].strip()
+
+
 # --- status ---
 
 
@@ -494,6 +527,33 @@ def test_catalog_add_competency_and_objective_with_link(service: CoreService) ->
     assert obj["created_at"] == FIXED_TIME
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"title": "Omitted Description"},
+        {"title": "Empty Description", "description": ""},
+    ],
+    ids=["omitted", "empty_string"],
+)
+def test_catalog_add_competency_allows_omitted_or_empty_description(
+    service: CoreService,
+    db_conn: sqlite3.Connection,
+    params: dict[str, Any],
+) -> None:
+    comp = service.dispatch(_make_request("catalog.add_competency", params))
+
+    assert comp["competency_id"].startswith("comp-")
+    assert comp["title"] == params["title"]
+    assert comp["description"] == ""
+    assert comp["created_at"] == FIXED_TIME
+
+    row = db_conn.execute(
+        "SELECT title, description FROM competencies WHERE competency_id = ?",
+        (comp["competency_id"],),
+    ).fetchone()
+    assert row == (params["title"], "")
+
+
 def test_catalog_add_objective_missing_competency_rolls_back(
     service: CoreService,
     db_conn: sqlite3.Connection,
@@ -538,6 +598,56 @@ def test_catalog_search_filters_case_insensitively(service: CoreService) -> None
     assert [c["title"] for c in result["competencies"]] == ["HTTP Caching"]
     assert [o["title"] for o in result["objectives"]] == ["Explain ETag"]
     assert result["objectives"][0]["competency_ids"] == [comp["competency_id"]]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_comp_title", "expected_obj_title"),
+    [
+        ("%", "100% Coverage", "Reach 95% pass rate"),
+        ("_", "snake_case naming", "Format user_id"),
+        ("\\", r"Windows C:\path", r"Escape \n literals"),
+    ],
+    ids=["percent", "underscore", "backslash"],
+)
+def test_catalog_search_escapes_sql_like_wildcards(
+    service: CoreService,
+    query: str,
+    expected_comp_title: str,
+    expected_obj_title: str,
+) -> None:
+    service.dispatch(
+        _make_request(
+            "catalog.add_competency",
+            {"title": "100% Coverage", "description": "Literal percent"},
+        )
+    )
+    service.dispatch(
+        _make_request(
+            "catalog.add_competency",
+            {"title": "snake_case naming", "description": "Literal underscore"},
+        )
+    )
+    service.dispatch(
+        _make_request(
+            "catalog.add_competency",
+            {"title": r"Windows C:\path", "description": "Literal backslash"},
+        )
+    )
+    service.dispatch(
+        _make_request(
+            "catalog.add_competency",
+            {"title": "Plain Topic", "description": "No special characters"},
+        )
+    )
+    _add_objective(service, title="Reach 95% pass rate", evidence="Percent metric")
+    _add_objective(service, title="Format user_id", evidence="Underscore identifier")
+    _add_objective(service, title=r"Escape \n literals", evidence="Backslash escape")
+    _add_objective(service, title="Plain Objective", evidence="No special characters")
+
+    result = service.dispatch(_make_request("catalog.search", {"query": query}))
+
+    assert [c["title"] for c in result["competencies"]] == [expected_comp_title]
+    assert [o["title"] for o in result["objectives"]] == [expected_obj_title]
 
 
 # --- observe ---
@@ -673,6 +783,93 @@ def test_assessment_register_pair_mismatch_raises_validation_error(service: Core
             _make_request(
                 "assessment.register",
                 {"workspace_id": ws_id, "questionnaire": raw_q, "rubric": bad_r},
+            )
+        )
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+
+
+def test_validate_rubric_accepts_valid_rubric() -> None:
+    from live_quiz.schemas import validate_rubric
+
+    raw = _make_rubric("obj-1")
+    rubric = validate_rubric(raw)
+
+    assert isinstance(rubric, Rubric)
+    assert rubric.schema_version == 1
+    assert rubric.criteria[0].criterion_id == "c1"
+
+
+@pytest.mark.parametrize("bad_version", [99, "1", True, None])
+def test_validate_rubric_rejects_unsupported_schema_version(bad_version: Any) -> None:
+    from live_quiz.schemas import validate_rubric
+
+    raw = _make_rubric("obj-1")
+    raw["schema_version"] = bad_version
+
+    with pytest.raises(UnsupportedSchemaVersionError, match="UNSUPPORTED_SCHEMA_VERSION"):
+        validate_rubric(raw)
+
+
+def test_validate_rubric_rejects_invalid_fields_and_non_mapping() -> None:
+    from live_quiz.schemas import validate_rubric
+
+    invalid = _make_rubric("obj-1")
+    invalid["criteria"] = []
+    with pytest.raises(ValidationError):
+        validate_rubric(invalid)
+
+    extra = _make_rubric("obj-1")
+    extra["unexpected"] = "nope"
+    with pytest.raises(ValidationError):
+        validate_rubric(extra)
+
+    with pytest.raises(ValidationError):
+        validate_rubric("not-a-mapping")
+
+
+@pytest.mark.parametrize("bad_version", [99, "1", True, None])
+def test_assessment_register_rubric_unsupported_schema_version(
+    service: CoreService,
+    bad_version: Any,
+) -> None:
+    ws_id = _init_workspace(service)["workspace_id"]
+    obj_id = _add_objective(service)["objective_id"]
+    bad_r = _make_rubric(obj_id)
+    bad_r["schema_version"] = bad_version
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(
+            _make_request(
+                "assessment.register",
+                {
+                    "workspace_id": ws_id,
+                    "questionnaire": _make_questionnaire([obj_id]),
+                    "rubric": bad_r,
+                },
+            )
+        )
+
+    assert exc_info.value.code == "UNSUPPORTED_SCHEMA_VERSION"
+
+
+def test_assessment_register_invalid_rubric_raises_validation_error(
+    service: CoreService,
+) -> None:
+    ws_id = _init_workspace(service)["workspace_id"]
+    obj_id = _add_objective(service)["objective_id"]
+    bad_r = _make_rubric(obj_id)
+    bad_r["criteria"] = []
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(
+            _make_request(
+                "assessment.register",
+                {
+                    "workspace_id": ws_id,
+                    "questionnaire": _make_questionnaire([obj_id]),
+                    "rubric": bad_r,
+                },
             )
         )
 
