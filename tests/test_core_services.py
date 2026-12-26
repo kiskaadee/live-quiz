@@ -938,6 +938,292 @@ def test_assessment_list_scopes_by_workspace_and_all(service: CoreService) -> No
     }
 
 
+class _FakeMonoClock:
+    """Deterministic monotonic nanosecond clock for session timing tests."""
+
+    def __init__(self, initial_ns: int = 1_000_000_000) -> None:
+        self.now_ns = initial_ns
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+    def advance_seconds(self, seconds: int) -> None:
+        self.now_ns += seconds * 1_000_000_000
+
+
+def _make_evaluation(
+    *,
+    attempt_id: str,
+    assessment_id: str,
+    objective_id: str,
+    debrief_probe: str = "Ask learner which status means Not Modified.",
+) -> dict[str, Any]:
+    return {
+        "attempt_id": attempt_id,
+        "assessment_id": assessment_id,
+        "schema_version": 1,
+        "criterion_results": [
+            {
+                "criterion_id": "c1",
+                "question_id": "q1",
+                "objective_id": objective_id,
+                "response_status": "UNANSWERED",
+                "attainment": "NO_EVIDENCE",
+                "draft_provenance_disclosed": False,
+                "failure_mode": None,
+                "misconception_hypothesis": None,
+                "confidence": None,
+                "debrief_probes": [debrief_probe],
+            }
+        ],
+    }
+
+
+def _setup_registered_assessment(
+    service: CoreService,
+) -> tuple[str, str, str]:
+    ws_id = _init_workspace(service)["workspace_id"]
+    obj_id = _add_objective(service)["objective_id"]
+    asmt_id = _register_assessment(service, ws_id, obj_id)["assessment_id"]
+    return ws_id, obj_id, asmt_id
+
+
+# --- session.* / evaluate.* IPC wiring & AC-TIM-02 ---
+
+
+def test_core_service_default_constructor_works_for_session_start(
+    db_conn: sqlite3.Connection,
+) -> None:
+    svc = CoreService(db_conn)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+
+    started = svc.dispatch(
+        _make_request("session.start", {"workspace_id": ws_id, "assessment_id": asmt_id})
+    )
+
+    assert started["attempt_id"].startswith("att-")
+    assert started["status"] == "ACTIVE"
+    assert started["launch_url"].startswith("http://127.0.0.1:0/session/bootstrap?token=")
+
+
+def test_core_service_forwards_http_and_timing_kwargs(
+    db_conn: sqlite3.Connection,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(
+        db_conn,
+        clock=lambda: FIXED_TIME,
+        http_host="::1",
+        http_port=8765,
+        checkpoint_interval_ms=250,
+        monotonic_clock=mono,
+    )
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+
+    started = svc.dispatch(
+        _make_request("session.start", {"workspace_id": ws_id, "assessment_id": asmt_id})
+    )
+    assert started["launch_url"].startswith("http://[::1]:8765/session/bootstrap?token=")
+
+    mono.advance_seconds(12)
+    paused = svc.dispatch(_make_request("session.pause", {"attempt_id": started["attempt_id"]}))
+    assert paused["status"] == "PAUSED"
+    assert paused["accumulated_active_ns"] == 12_000_000_000
+
+
+def test_session_lifecycle_ipc_start_pause_resume_close_early(
+    db_conn: sqlite3.Connection,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(
+        db_conn,
+        clock=lambda: FIXED_TIME,
+        http_host="127.0.0.1",
+        http_port=9123,
+        monotonic_clock=mono,
+    )
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+
+    started = svc.dispatch(
+        _make_request("session.start", {"workspace_id": ws_id, "assessment_id": asmt_id})
+    )
+    attempt_id = started["attempt_id"]
+    assert started["status"] == "ACTIVE"
+    assert started["launch_url"].startswith("http://127.0.0.1:9123/session/bootstrap?token=")
+
+    mono.advance_seconds(10)
+    paused = svc.dispatch(_make_request("session.pause", {"attempt_id": attempt_id}))
+    assert paused["attempt_id"] == attempt_id
+    assert paused["status"] == "PAUSED"
+    assert paused["accumulated_active_ns"] == 10_000_000_000
+
+    resumed = svc.dispatch(_make_request("session.resume", {"attempt_id": attempt_id}))
+    assert resumed["attempt_id"] == attempt_id
+    assert resumed["status"] == "ACTIVE"
+    assert resumed["accumulated_active_ns"] == 10_000_000_000
+    assert resumed["launch_url"].startswith("http://127.0.0.1:9123/session/bootstrap?token=")
+    assert resumed["launch_url"] != started["launch_url"]
+
+    mono.advance_seconds(5)
+    closed = svc.dispatch(_make_request("session.close_early", {"attempt_id": attempt_id}))
+    assert closed["attempt_id"] == attempt_id
+    assert closed["status"] == "CLOSED_EARLY"
+    assert closed["accumulated_active_ns"] == 15_000_000_000
+    assert closed["terminated_at"] == FIXED_TIME
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("session.start", {"workspace_id": "ws-1"}),
+        ("session.start", {"assessment_id": "asmt-1"}),
+        ("session.pause", {}),
+        ("session.resume", {}),
+        ("session.close_early", {}),
+        ("evaluate.fetch", {}),
+        ("evaluate.submit", {"attempt_id": "att-1"}),
+        ("evaluate.submit", {"evaluation": {"schema_version": 1}}),
+    ],
+    ids=[
+        "start_missing_assessment",
+        "start_missing_workspace",
+        "pause_missing_attempt",
+        "resume_missing_attempt",
+        "close_early_missing_attempt",
+        "eval_fetch_missing_attempt",
+        "eval_submit_missing_evaluation",
+        "eval_submit_missing_attempt",
+    ],
+)
+def test_session_and_evaluate_ipc_validate_required_params(
+    service: CoreService,
+    method: str,
+    params: dict[str, Any],
+) -> None:
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(_make_request(method, params))
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert "unknown ipc method" not in exc_info.value.message.lower()
+
+
+def test_evaluate_fetch_and_submit_ipc_gating_idempotency_and_conflict(
+    db_conn: sqlite3.Connection,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
+
+    started = svc.dispatch(
+        _make_request("session.start", {"workspace_id": ws_id, "assessment_id": asmt_id})
+    )
+    attempt_id = started["attempt_id"]
+
+    # Blocked while ACTIVE
+    with pytest.raises(IpcDomainError) as active_exc:
+        svc.dispatch(_make_request("evaluate.fetch", {"attempt_id": attempt_id}))
+    assert active_exc.value.code == "RUBRIC_ACCESS_BLOCKED"
+    assert active_exc.value.exit_code == 7
+
+    # Blocked while PAUSED
+    svc.dispatch(_make_request("session.pause", {"attempt_id": attempt_id}))
+    with pytest.raises(IpcDomainError) as paused_exc:
+        svc.dispatch(_make_request("evaluate.fetch", {"attempt_id": attempt_id}))
+    assert paused_exc.value.code == "RUBRIC_ACCESS_BLOCKED"
+    assert paused_exc.value.exit_code == 7
+
+    # Unblocked once CLOSED_EARLY
+    svc.dispatch(_make_request("session.close_early", {"attempt_id": attempt_id}))
+    fetched = svc.dispatch(_make_request("evaluate.fetch", {"attempt_id": attempt_id}))
+    assert fetched["attempt"]["attempt_id"] == attempt_id
+    assert fetched["attempt"]["status"] == "CLOSED_EARLY"
+    assert fetched["rubric"]["criteria"][0]["criterion_id"] == "c1"
+
+    # First submit persists with idempotent=False
+    evaluation = _make_evaluation(
+        attempt_id=attempt_id,
+        assessment_id=asmt_id,
+        objective_id=obj_id,
+    )
+    first = svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {"attempt_id": attempt_id, "evaluation": evaluation},
+        )
+    )
+    assert first["evaluation_id"].startswith("eval-")
+    assert first["attempt_id"] == attempt_id
+    assert first["assessment_id"] == asmt_id
+    assert first["idempotent"] is False
+
+    # Identical retry returns idempotent=True
+    retry = svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {"attempt_id": attempt_id, "evaluation": evaluation},
+        )
+    )
+    assert retry["evaluation_id"] == first["evaluation_id"]
+    assert retry["idempotent"] is True
+
+    # Differing retry fails with CONFLICT_EVALUATION_MISMATCH (exit code 8)
+    mismatch = _make_evaluation(
+        attempt_id=attempt_id,
+        assessment_id=asmt_id,
+        objective_id=obj_id,
+        debrief_probe="Conflicting debrief probe.",
+    )
+    with pytest.raises(IpcDomainError) as conflict_exc:
+        svc.dispatch(
+            _make_request(
+                "evaluate.submit",
+                {"attempt_id": attempt_id, "evaluation": mismatch},
+            )
+        )
+    assert conflict_exc.value.code == "CONFLICT_EVALUATION_MISMATCH"
+    assert conflict_exc.value.exit_code == 8
+
+
+def test_status_admits_deadline_lazily_and_unblocks_evaluate_fetch(
+    db_conn: sqlite3.Connection,
+) -> None:
+    """AC-TIM-02: status dispatch admits expired ACTIVE attempt before reading state."""
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+
+    started = svc.dispatch(
+        _make_request("session.start", {"workspace_id": ws_id, "assessment_id": asmt_id})
+    )
+    attempt_id = started["attempt_id"]
+
+    # Exceed the 600-second timed limit on the monotonic clock.
+    mono.advance_seconds(600)
+
+    payload = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"workspace_id": ws_id}))
+    )
+    assert payload.active_attempt is None
+    assert payload.paused_attempts == []
+    assert len(payload.interactions) == 1
+    assert payload.interactions[0].attempt_id == attempt_id
+    assert payload.interactions[0].disposition == "OPEN"
+    assert payload.interactions[0].sub_phase == "awaiting_evaluation"
+
+    row = db_conn.execute(
+        "SELECT status, accumulated_active_ns FROM attempts WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "TIMED_OUT"
+    assert row[1] == 600_000_000_000
+
+    # Lazy timeout also unblocks rubric retrieval for evaluation.
+    fetched = svc.dispatch(_make_request("evaluate.fetch", {"attempt_id": attempt_id}))
+    assert fetched["attempt"]["attempt_id"] == attempt_id
+    assert fetched["attempt"]["status"] == "TIMED_OUT"
+
+
 # --- unknown method ---
 
 

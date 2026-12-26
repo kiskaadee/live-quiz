@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import threading
@@ -736,6 +737,659 @@ def test_validate_rejects_unsupported_rubric_schema_version(
     assert envelope.cli_schema_version == 1
     assert envelope.ok is False
     assert envelope.error.code == "UNSUPPORTED_SCHEMA_VERSION"
+
+
+def _make_unanswered_evaluation(
+    *,
+    attempt_id: str,
+    assessment_id: str,
+    objective_id: str,
+    question_ids: list[str] | None = None,
+    criterion_ids: list[str] | None = None,
+    probe: str = "What status code indicates a cached resource is unchanged?",
+    reverse: bool = False,
+) -> dict[str, Any]:
+    """Build a schema-valid UNANSWERED evaluation matching the registered criteria."""
+    q_ids = question_ids if question_ids is not None else ["q1"]
+    c_ids = criterion_ids if criterion_ids is not None else ["c1"]
+    results = [
+        {
+            "criterion_id": criterion_id,
+            "question_id": question_id,
+            "objective_id": objective_id,
+            "response_status": "UNANSWERED",
+            "attainment": "NO_EVIDENCE",
+            "draft_provenance_disclosed": False,
+            "failure_mode": None,
+            "misconception_hypothesis": None,
+            "confidence": None,
+            "debrief_probes": [probe],
+        }
+        for criterion_id, question_id in zip(c_ids, q_ids, strict=True)
+    ]
+    if reverse:
+        results = list(reversed(results))
+    return {
+        "attempt_id": attempt_id,
+        "assessment_id": assessment_id,
+        "schema_version": 1,
+        "criterion_results": results,
+    }
+
+
+def _bootstrap_registered_assessment(
+    tmp_path: Path,
+    ws_dir: Path,
+    socket_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    two_questions: bool = False,
+) -> tuple[str, str]:
+    """Init workspace, add catalog objective, register assessment; return `(obj_id, asmt_id)`."""
+    monkeypatch.chdir(ws_dir)
+    assert cli.main(["--socket-path", str(socket_path), "init", "--name", "sess-ws", "--json"]) == 0
+    CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+    assert (
+        cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "catalog",
+                "add-objective",
+                "--title",
+                "Explain HTTP 304",
+                "--evidence",
+                "Learner explains ETag revalidation.",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    objective_id = cast(
+        str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["objective_id"]
+    )
+
+    q_payload = _make_questionnaire([objective_id])
+    r_payload = _make_rubric(objective_id)
+    if two_questions:
+        q_payload["questions"].append(
+            {
+                "id": "q2",
+                "type": "select",
+                "prompt": "Which header carries the resource validator?",
+                "objectives": [objective_id],
+                "selection_mode": "single",
+                "options": [
+                    {"id": "a", "label": "ETag"},
+                    {"id": "b", "label": "Host"},
+                ],
+            }
+        )
+        r_payload["criteria"].append(
+            {
+                "criterion_id": "c2",
+                "question_id": "q2",
+                "objective_id": objective_id,
+                "expected_answer": "a",
+                "attainment_levels": {
+                    "COMPLETE": "Selects ETag.",
+                    "PARTIAL": "N/A for single choice.",
+                    "INSUFFICIENT": "Selects Host.",
+                },
+                "failure_modes": ["CONCEPTUAL"],
+                "misconception_signatures": ["Confuses ETag with Host"],
+            }
+        )
+
+    q_path = _write_json(tmp_path / "session_q.json", q_payload)
+    r_path = _write_json(tmp_path / "session_r.json", r_payload)
+    assert (
+        cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "assessment",
+                "register",
+                "--questionnaire",
+                str(q_path),
+                "--rubric",
+                str(r_path),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assessment_id = cast(
+        str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["assessment_id"]
+    )
+    return objective_id, assessment_id
+
+
+def test_session_lifecycle_uses_ancestor_workspace_and_transitions_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify session start/pause/resume/close-early happy path and ancestor workspace lookup."""
+    ws_dir = tmp_path / "study"
+    nested_dir = ws_dir / "notes" / "http"
+    nested_dir.mkdir(parents=True)
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        monkeypatch.chdir(nested_dir)
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "start",
+                "--assessment-id",
+                assessment_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        start_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert start_env.cli_schema_version == 1
+        assert start_env.command == "session start"
+        assert start_env.data["status"] == "ACTIVE"
+        assert start_env.data["assessment_id"] == assessment_id
+        first_launch_url = start_env.data["launch_url"]
+        assert isinstance(first_launch_url, str) and "/session/bootstrap?token=" in first_launch_url
+        attempt_id = cast(str, start_env.data["attempt_id"])
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "pause",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        pause_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert pause_env.cli_schema_version == 1
+        assert pause_env.command == "session pause"
+        assert pause_env.data["status"] == "PAUSED"
+        assert pause_env.data["attempt_id"] == attempt_id
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "resume",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        resume_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert resume_env.cli_schema_version == 1
+        assert resume_env.command == "session resume"
+        assert resume_env.data["status"] == "ACTIVE"
+        resumed_launch_url = resume_env.data["launch_url"]
+        assert (
+            isinstance(resumed_launch_url, str)
+            and "/session/bootstrap?token=" in resumed_launch_url
+            and resumed_launch_url != first_launch_url
+        )
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "close-early",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        close_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert close_env.cli_schema_version == 1
+        assert close_env.command == "session close-early"
+        assert close_env.data["status"] == "CLOSED_EARLY"
+        assert close_env.data["attempt_id"] == attempt_id
+
+
+def test_session_start_rejects_second_active_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Starting a second attempt while one is ACTIVE exits 6 with ACTIVE_SESSION_EXISTS."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "start",
+                    "--assessment-id",
+                    assessment_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "start",
+                "--assessment-id",
+                assessment_id,
+                "--json",
+            ]
+        )
+        assert rc == 6
+        err_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert err_env.cli_schema_version == 1
+        assert err_env.ok is False
+        assert err_env.command == "session start"
+        assert err_env.error.code == "ACTIVE_SESSION_EXISTS"
+
+
+def test_session_pause_rejects_paused_and_terminal_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pausing a PAUSED or CLOSED_EARLY attempt exits 15 with INVALID_STATE_TRANSITION."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "start",
+                    "--assessment-id",
+                    assessment_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        attempt_id = cast(
+            str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "pause",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "pause",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 15
+        paused_err = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert paused_err.cli_schema_version == 1
+        assert paused_err.command == "session pause"
+        assert paused_err.error.code == "INVALID_STATE_TRANSITION"
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "close-early",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "pause",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 15
+        terminal_err = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert terminal_err.cli_schema_version == 1
+        assert terminal_err.command == "session pause"
+        assert terminal_err.error.code == "INVALID_STATE_TRANSITION"
+
+
+def test_evaluate_fetch_gated_until_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """evaluate fetch fails closed (exit 7) while ACTIVE/PAUSED and succeeds once CLOSED_EARLY."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "start",
+                    "--assessment-id",
+                    assessment_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        attempt_id = cast(
+            str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
+        )
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "fetch",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 7
+        active_err = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert active_err.cli_schema_version == 1
+        assert active_err.command == "evaluate fetch"
+        assert active_err.error.code == "RUBRIC_ACCESS_BLOCKED"
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "pause",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "fetch",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 7
+        paused_err = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert paused_err.cli_schema_version == 1
+        assert paused_err.command == "evaluate fetch"
+        assert paused_err.error.code == "RUBRIC_ACCESS_BLOCKED"
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "close-early",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "fetch",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        fetch_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert fetch_env.cli_schema_version == 1
+        assert fetch_env.command == "evaluate fetch"
+        assert fetch_env.data["attempt"]["attempt_id"] == attempt_id
+        assert fetch_env.data["attempt"]["status"] == "CLOSED_EARLY"
+        assert fetch_env.data["rubric"]["schema_version"] == 1
+        assert len(fetch_env.data["rubric"]["criteria"]) == 1
+
+
+def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify evaluate submit via file, reordered stdin retry, conflict (exit 8), and bad JSON."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys, two_questions=True
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "start",
+                    "--assessment-id",
+                    assessment_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        attempt_id = cast(
+            str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
+        )
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "close-early",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        eval_payload = _make_unanswered_evaluation(
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            question_ids=["q1", "q2"],
+            criterion_ids=["c1", "c2"],
+        )
+        eval_path = _write_json(tmp_path / "evaluation.json", eval_payload)
+
+        # 1. File path submission -> idempotent: False
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "submit",
+                "--attempt-id",
+                attempt_id,
+                "--evaluation",
+                str(eval_path),
+                "--json",
+            ]
+        )
+        assert rc == 0
+        first_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert first_env.cli_schema_version == 1
+        assert first_env.command == "evaluate submit"
+        assert first_env.data["attempt_id"] == attempt_id
+        assert first_env.data["idempotent"] is False
+
+        # 2. Stdin submission with reordered criterion_results -> idempotent: True
+        reordered_payload = _make_unanswered_evaluation(
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            question_ids=["q1", "q2"],
+            criterion_ids=["c1", "c2"],
+            reverse=True,
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(reordered_payload)))
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "submit",
+                "--attempt-id",
+                attempt_id,
+                "--evaluation",
+                "-",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        retry_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert retry_env.cli_schema_version == 1
+        assert retry_env.command == "evaluate submit"
+        assert retry_env.data["attempt_id"] == attempt_id
+        assert retry_env.data["idempotent"] is True
+
+        # 3. Conflicting submission -> CONFLICT_EVALUATION_MISMATCH (exit 8)
+        conflict_payload = _make_unanswered_evaluation(
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            question_ids=["q1", "q2"],
+            criterion_ids=["c1", "c2"],
+            probe="Conflicting debrief probe text.",
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(conflict_payload)))
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "submit",
+                "--attempt-id",
+                attempt_id,
+                "--evaluation",
+                "-",
+                "--json",
+            ]
+        )
+        assert rc == 8
+        conflict_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert conflict_env.cli_schema_version == 1
+        assert conflict_env.ok is False
+        assert conflict_env.command == "evaluate submit"
+        assert conflict_env.error.code == "CONFLICT_EVALUATION_MISMATCH"
+
+        # 4. Invalid JSON on stdin -> VALIDATION_ERROR (exit 2)
+        monkeypatch.setattr("sys.stdin", io.StringIO("{not-valid-json"))
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "submit",
+                "--attempt-id",
+                attempt_id,
+                "--evaluation",
+                "-",
+                "--json",
+            ]
+        )
+        assert rc == 2
+        bad_json_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert bad_json_env.cli_schema_version == 1
+        assert bad_json_env.ok is False
+        assert bad_json_env.command == "evaluate submit"
+        assert bad_json_env.error.code == "VALIDATION_ERROR"
 
 
 @pytest.mark.parametrize("case", ["extra_field", "missing_criteria", "invalid_failure_mode"])

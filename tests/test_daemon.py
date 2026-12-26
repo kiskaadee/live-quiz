@@ -256,6 +256,157 @@ def test_daemon_stop_unlinks_socket_and_is_idempotent(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def _setup_workspace_and_assessment(socket_path: Path) -> tuple[str, str]:
+    """Register a workspace, objective, and timed assessment over IPC."""
+    ws = send_request(socket_path, "workspace.init", {"root_path": "/tmp/ws-daemon", "name": "d"})
+    obj = send_request(
+        socket_path,
+        "catalog.add_objective",
+        {
+            "title": "Explain HTTP 304",
+            "evidence": "Explains conditional GET revalidation.",
+            "competency_ids": [],
+        },
+    )
+    obj_id = obj["objective_id"]
+    asmt = send_request(
+        socket_path,
+        "assessment.register",
+        {
+            "workspace_id": ws["workspace_id"],
+            "questionnaire": {
+                "schema_version": 1,
+                "title": "Daemon Quiz",
+                "objectives": [obj_id],
+                "timing": {"mode": "timed", "time_limit_seconds": 600},
+                "questions": [
+                    {
+                        "id": "q1",
+                        "type": "select",
+                        "prompt": "Which status means Not Modified?",
+                        "objectives": [obj_id],
+                        "selection_mode": "single",
+                        "options": [
+                            {"id": "a", "label": "304"},
+                            {"id": "b", "label": "200"},
+                        ],
+                    }
+                ],
+            },
+            "rubric": {
+                "schema_version": 1,
+                "criteria": [
+                    {
+                        "criterion_id": "c1",
+                        "question_id": "q1",
+                        "objective_id": obj_id,
+                        "expected_answer": "a",
+                        "attainment_levels": {
+                            "COMPLETE": "Selects 304.",
+                            "PARTIAL": "N/A.",
+                            "INSUFFICIENT": "Selects 200.",
+                        },
+                        "failure_modes": ["CONCEPTUAL"],
+                        "misconception_signatures": ["Confuses 304 with 200"],
+                    }
+                ],
+            },
+        },
+    )
+    return ws["workspace_id"], asmt["assessment_id"]
+
+
+def _read_accumulated_active_ns(db_path: Path, attempt_id: str) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT accumulated_active_ns FROM attempts WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
+        assert row is not None
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def test_daemon_forwards_config_to_session_launch_url(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="::1",
+        http_port=8765,
+        checkpoint_interval_ms=250,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        await daemon.start()
+        try:
+            ws_id, asmt_id = await asyncio.to_thread(_setup_workspace_and_assessment, socket_path)
+            started = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "session.start",
+                {"workspace_id": ws_id, "assessment_id": asmt_id},
+            )
+            assert started["status"] == "ACTIVE"
+            assert started["launch_url"].startswith("http://[::1]:8765/session/bootstrap?token=")
+        finally:
+            await daemon.stop()
+
+    asyncio.run(scenario())
+
+
+def test_daemon_background_checkpoint_advances_active_time_and_stops_cleanly(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+        checkpoint_interval_ms=50,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        tasks_before = set(asyncio.all_tasks())
+        await daemon.start()
+        try:
+            ws_id, asmt_id = await asyncio.to_thread(_setup_workspace_and_assessment, socket_path)
+            started = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "session.start",
+                {"workspace_id": ws_id, "assessment_id": asmt_id},
+            )
+            attempt_id = started["attempt_id"]
+
+            accumulated = 0
+            for _ in range(25):
+                await asyncio.sleep(0.02)
+                accumulated = _read_accumulated_active_ns(db_path, attempt_id)
+                if accumulated > 0:
+                    break
+
+            assert accumulated > 0, "Expected background checkpoint loop to persist elapsed time"
+        finally:
+            await daemon.stop()
+
+        leaked_tasks = set(asyncio.all_tasks()) - tasks_before
+        assert not leaked_tasks, f"Pending tasks leaked after stop(): {leaked_tasks}"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("http_port", [0, 65535])
 def test_daemon_config_accepts_valid_http_port_boundaries(tmp_path: Path, http_port: int) -> None:
     config = DaemonConfig(
