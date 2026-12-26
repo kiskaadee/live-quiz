@@ -375,6 +375,19 @@ class Evaluation(StrictBaseModel):
         return self
 
 
+def validate_evaluation(raw: Any) -> Evaluation:
+    """Validate an evaluation payload, failing closed on bad schema_version."""
+    if not isinstance(raw, Mapping):
+        return Evaluation.model_validate(raw)
+    mapping = cast(Mapping[str, Any], raw)
+    version: Any = mapping.get("schema_version")
+    if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
+        raise UnsupportedSchemaVersionError(
+            f"UNSUPPORTED_SCHEMA_VERSION: expected {SUPPORTED_SCHEMA_VERSION}, got {version!r}"
+        )
+    return Evaluation.model_validate(mapping)
+
+
 def canonical_evaluation_digest(evaluation: Evaluation) -> str:
     """Compute a deterministic SHA-256 digest for AC-CON-07 idempotent retry equality."""
     data = evaluation.model_dump(mode="json")

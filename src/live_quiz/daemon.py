@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import signal
 import sqlite3
 import sys
@@ -16,10 +17,12 @@ from typing import cast
 from live_quiz.ipc import IpcDomainError, IpcServer
 from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
 from live_quiz.services.core import CoreService
+from live_quiz.services.session import SessionService
 from live_quiz.store.health import DbHealthError, open_verified_connection
 from live_quiz.store.reconcile import reconcile_startup_attempts
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +93,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _checkpoint_loop(
+    session_service: SessionService,
+    interval_s: float,
+    stop_event: asyncio.Event,
+) -> None:
+    """Periodically persist monotonic active time until stopped or cancelled."""
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
+        except TimeoutError:
+            try:
+                session_service.checkpoint_active()
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Transient SQLite error during checkpoint; will retry: %s",
+                    exc,
+                )
+        except asyncio.CancelledError:
+            break
+
+
 class LmsdDaemon:
     """Lifecycle coordinator for database verification, reconciliation, and IPC serving."""
 
@@ -98,6 +122,8 @@ class LmsdDaemon:
         self._conn: sqlite3.Connection | None = None
         self._service: CoreService | None = None
         self._server: IpcServer | None = None
+        self._checkpoint_stop: asyncio.Event | None = None
+        self._checkpoint_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         """Verify DB health, reconcile stale ACTIVE attempts, and start IPC serving."""
@@ -106,31 +132,76 @@ class LmsdDaemon:
 
         # Why: open_verified_connection fails closed without creating or migrating the DB.
         conn = open_verified_connection(self.config.db_path)
+        started_server: IpcServer | None = None
+        checkpoint_stop: asyncio.Event | None = None
+        checkpoint_task: asyncio.Task[None] | None = None
         try:
             reconcile_startup_attempts(conn)
-            service = CoreService(conn)
+            service = CoreService(
+                conn,
+                http_host=self.config.http_host,
+                http_port=self.config.http_port,
+            )
             server = IpcServer(self.config.socket_path, service.dispatch)
             await server.start()
+            started_server = server
+            checkpoint_stop = asyncio.Event()
+            checkpoint_task = asyncio.create_task(
+                _checkpoint_loop(
+                    service.session_service,
+                    self.config.checkpoint_interval_ms / 1000.0,
+                    checkpoint_stop,
+                )
+            )
         except BaseException:
-            # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
-            conn.close()
+            try:
+                if checkpoint_stop is not None:
+                    checkpoint_stop.set()
+                if checkpoint_task is not None:
+                    if not checkpoint_task.done():
+                        checkpoint_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await checkpoint_task
+            finally:
+                try:
+                    if started_server is not None:
+                        await started_server.stop()
+                finally:
+                    # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
+                    conn.close()
             raise
 
         self._conn = conn
         self._service = service
         self._server = server
+        self._checkpoint_stop = checkpoint_stop
+        self._checkpoint_task = checkpoint_task
 
     async def stop(self) -> None:
-        """Idempotently stop the IPC server and close the SQLite connection."""
-        if self._server is not None:
-            server = self._server
-            self._server = None
-            await server.stop()
+        """Idempotently stop checkpointing and the IPC server, then close the SQLite connection."""
+        if self._checkpoint_stop is not None:
+            self._checkpoint_stop.set()
+            self._checkpoint_stop = None
+        task = self._checkpoint_task
+        self._checkpoint_task = None
+        server = self._server
+        self._server = None
         self._service = None
-        if self._conn is not None:
-            conn = self._conn
-            self._conn = None
-            conn.close()
+        conn = self._conn
+        self._conn = None
+        try:
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            try:
+                if server is not None:
+                    await server.stop()
+            finally:
+                if conn is not None:
+                    conn.close()
 
     async def serve_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Run the daemon until ``stop_event`` is set or a termination signal arrives."""
