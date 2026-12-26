@@ -257,3 +257,61 @@ def test_daemon_stop_unlinks_socket_and_is_idempotent(tmp_path: Path) -> None:
         assert not socket_path.exists()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("http_port", [0, 65535])
+def test_daemon_config_accepts_valid_http_port_boundaries(tmp_path: Path, http_port: int) -> None:
+    config = DaemonConfig(
+        db_path=tmp_path / "lms.sqlite3",
+        socket_path=tmp_path / "lmsd.sock",
+        http_port=http_port,
+    )
+    assert config.http_port == http_port
+
+
+@pytest.mark.parametrize("http_port", [-1, 65536])
+def test_daemon_config_rejects_invalid_http_port_boundaries(tmp_path: Path, http_port: int) -> None:
+    with pytest.raises(ValueError, match="http_port"):
+        DaemonConfig(
+            db_path=tmp_path / "lms.sqlite3",
+            socket_path=tmp_path / "lmsd.sock",
+            http_port=http_port,
+        )
+
+
+def test_daemon_config_accepts_min_checkpoint_interval_ms(tmp_path: Path) -> None:
+    config = DaemonConfig(
+        db_path=tmp_path / "lms.sqlite3",
+        socket_path=tmp_path / "lmsd.sock",
+        checkpoint_interval_ms=1,
+    )
+    assert config.checkpoint_interval_ms == 1
+
+
+def test_daemon_config_rejects_zero_checkpoint_interval_ms(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="checkpoint_interval_ms"):
+        DaemonConfig(
+            db_path=tmp_path / "lms.sqlite3",
+            socket_path=tmp_path / "lmsd.sock",
+            checkpoint_interval_ms=0,
+        )
+
+
+@pytest.mark.parametrize("http_host", ["127.0.0.1", "::1"])
+def test_daemon_config_accepts_loopback_http_hosts(tmp_path: Path, http_host: str) -> None:
+    config = DaemonConfig(
+        db_path=tmp_path / "lms.sqlite3",
+        socket_path=tmp_path / "lmsd.sock",
+        http_host=http_host,
+    )
+    assert config.http_host == http_host
+
+
+@pytest.mark.parametrize("http_host", ["0.0.0.0", "192.168.1.1"])
+def test_daemon_config_rejects_non_loopback_http_hosts(tmp_path: Path, http_host: str) -> None:
+    with pytest.raises(ValueError, match="http_host"):
+        DaemonConfig(
+            db_path=tmp_path / "lms.sqlite3",
+            socket_path=tmp_path / "lmsd.sock",
+            http_host=http_host,
+        )
