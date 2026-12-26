@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -171,13 +172,13 @@ class CoreService:
         return ("workspace", workspace_id)
 
     def _workspace_init(self, params: dict[str, Any]) -> dict[str, Any]:
-        root_path = _require_non_empty_str(params, "root_path")
+        root_path = os.path.normpath(_require_non_empty_str(params, "root_path"))
         name = _optional_str(params, "name")
         existing_workspace_id = _optional_str(params, "existing_workspace_id")
 
         if existing_workspace_id is not None:
             existing = self._require_workspace(existing_workspace_id)
-            if existing["root_path"] != root_path:
+            if os.path.normpath(existing["root_path"]) != root_path:
                 raise IpcDomainError(
                     code="UNREGISTERED_WORKSPACE_MARKER",
                     message=(

@@ -10,7 +10,6 @@ import pytest
 
 from live_quiz.daemon import DaemonConfig, LmsdDaemon, build_parser, main
 from live_quiz.ipc import send_request
-from live_quiz.schemas.cli_contracts import exit_code_for_error
 from live_quiz.store.migrations import apply_migrations
 
 
@@ -156,7 +155,6 @@ def test_main_fails_closed_on_missing_db_without_creating_files(
     )
 
     captured = capsys.readouterr()
-    assert exit_code == exit_code_for_error("NOT_PROVISIONED")
     assert exit_code == 10
     assert captured.err.strip()
     assert not db_path.exists()
@@ -181,7 +179,6 @@ def test_main_fails_closed_on_v0_db_without_auto_migrating(
     )
 
     captured = capsys.readouterr()
-    assert exit_code == exit_code_for_error("MIGRATION_REQUIRED")
     assert exit_code == 13
     assert captured.err.strip()
     assert _read_user_version(db_path) == 0

@@ -304,6 +304,29 @@ def test_workspace_init_mismatched_existing_id_root_path_fails_closed(
     assert isinstance(err.details["resolution"], str) and err.details["resolution"].strip()
 
 
+@pytest.mark.parametrize(
+    "use_existing_id",
+    [True, False],
+    ids=["with_existing_id", "without_existing_id"],
+)
+def test_workspace_init_normalizes_trailing_slash_root_path(
+    service: CoreService,
+    db_conn: sqlite3.Connection,
+    use_existing_id: bool,
+) -> None:
+    first = _init_workspace(service, root_path="/study/norm", name="norm")
+    params: dict[str, Any] = {"root_path": "/study/norm/", "name": "norm-other"}
+    if use_existing_id:
+        params["existing_workspace_id"] = first["workspace_id"]
+
+    second = service.dispatch(_make_request("workspace.init", params))
+
+    assert second["workspace_id"] == first["workspace_id"]
+    assert second["root_path"] == first["root_path"]
+    assert second["created"] is False
+    assert db_conn.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 1
+
+
 # --- status ---
 
 
@@ -537,7 +560,6 @@ def test_catalog_add_competency_and_objective_with_link(service: CoreService) ->
 )
 def test_catalog_add_competency_allows_omitted_or_empty_description(
     service: CoreService,
-    db_conn: sqlite3.Connection,
     params: dict[str, Any],
 ) -> None:
     comp = service.dispatch(_make_request("catalog.add_competency", params))
@@ -547,11 +569,14 @@ def test_catalog_add_competency_allows_omitted_or_empty_description(
     assert comp["description"] == ""
     assert comp["created_at"] == FIXED_TIME
 
-    row = db_conn.execute(
-        "SELECT title, description FROM competencies WHERE competency_id = ?",
-        (comp["competency_id"],),
-    ).fetchone()
-    assert row == (params["title"], "")
+    search_result = service.dispatch(
+        _make_request("catalog.search", {"query": params["title"]})
+    )
+    assert len(search_result["competencies"]) == 1
+    stored = search_result["competencies"][0]
+    assert stored["competency_id"] == comp["competency_id"]
+    assert stored["title"] == params["title"]
+    assert stored["description"] == ""
 
 
 def test_catalog_add_objective_missing_competency_rolls_back(
@@ -811,21 +836,20 @@ def test_validate_rubric_rejects_unsupported_schema_version(bad_version: Any) ->
         validate_rubric(raw)
 
 
-def test_validate_rubric_rejects_invalid_fields_and_non_mapping() -> None:
+@pytest.mark.parametrize(
+    "bad_rubric",
+    [
+        {**_make_rubric("obj-1"), "criteria": []},
+        {**_make_rubric("obj-1"), "unexpected": "nope"},
+        "not-a-mapping",
+    ],
+    ids=["empty_criteria", "extra_field", "non_mapping"],
+)
+def test_validate_rubric_rejects_invalid_fields_and_non_mapping(bad_rubric: Any) -> None:
     from live_quiz.schemas import validate_rubric
 
-    invalid = _make_rubric("obj-1")
-    invalid["criteria"] = []
     with pytest.raises(ValidationError):
-        validate_rubric(invalid)
-
-    extra = _make_rubric("obj-1")
-    extra["unexpected"] = "nope"
-    with pytest.raises(ValidationError):
-        validate_rubric(extra)
-
-    with pytest.raises(ValidationError):
-        validate_rubric("not-a-mapping")
+        validate_rubric(bad_rubric)
 
 
 @pytest.mark.parametrize("bad_version", [99, "1", True, None])
