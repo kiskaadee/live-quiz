@@ -4,71 +4,81 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
-from datetime import UTC, datetime
-from typing import Any, cast
-from uuid import uuid4
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
 from live_quiz.ipc.errors import IpcDomainError
-from live_quiz.schemas.base import SUPPORTED_SCHEMA_VERSION
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.contracts import (
     Attempt,
     Evaluation,
     Rubric,
     evaluations_equal,
+    validate_evaluation,
     validate_questionnaire,
     validate_rubric,
 )
+from live_quiz.services._common import new_id, utc_now_iso, write_transaction
 from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
 _NON_TERMINAL_STATUSES = frozenset({"ACTIVE", "PAUSED"})
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "CLOSED_EARLY", "TIMED_OUT"})
-
-
-def _utc_now_iso() -> str:
-    """Return the current UTC timestamp in strict ISO-8601 format ending with 'Z'."""
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _new_id(prefix: str) -> str:
-    """Generate an opaque flat identifier with the given domain prefix."""
-    return f"{prefix}-{uuid4().hex[:12]}"
-
-
-@contextmanager
-def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
-    """Execute a mutation batch inside an explicit BEGIN IMMEDIATE transaction."""
-    if conn.in_transaction:
-        conn.rollback()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    else:
-        conn.commit()
+_T = TypeVar("_T")
 
 
 def _parse_evaluation(raw_evaluation: Any) -> Evaluation:
     """Validate an incoming evaluation payload with strict schema_version gating."""
-    if isinstance(raw_evaluation, Mapping):
-        mapping = cast(Mapping[str, Any], raw_evaluation)
-        version: Any = mapping.get("schema_version")
-        if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
-            raise IpcDomainError(
-                "UNSUPPORTED_SCHEMA_VERSION",
-                f"Expected schema_version {SUPPORTED_SCHEMA_VERSION}, got {version!r}",
-            )
     try:
-        return Evaluation.model_validate(raw_evaluation)
+        return validate_evaluation(raw_evaluation)
+    except UnsupportedSchemaVersionError as exc:
+        raise IpcDomainError("UNSUPPORTED_SCHEMA_VERSION", str(exc)) from exc
     except ValidationError as exc:
         raise IpcDomainError("VALIDATION_ERROR", str(exc)) from exc
+
+
+def _decode_stored_json(raw_json: str, *, label: str) -> Any:
+    """Decode persisted JSON, mapping decode errors to CORRUPT."""
+    try:
+        return json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc
+
+
+def _validate_stored(raw_json: str, validator: Callable[[Any], _T], *, label: str) -> _T:
+    """Decode and validate a persisted JSON contract, mapping failures to CORRUPT."""
+    decoded = _decode_stored_json(raw_json, label=label)
+    try:
+        return validator(decoded)
+    except (ValidationError, UnsupportedSchemaVersionError) as exc:
+        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc
+
+
+def _resolve_existing_evaluation(
+    existing: dict[str, Any],
+    evaluation: Evaluation,
+    attempt_id: str,
+) -> dict[str, Any]:
+    """Return idempotent metadata if stored evaluation matches, else raise conflict."""
+    existing_eval = _validate_stored(
+        existing["evaluation_json"],
+        validate_evaluation,
+        label="evaluation",
+    )
+    if evaluations_equal(existing_eval, evaluation):
+        return {
+            "evaluation_id": existing["evaluation_id"],
+            "attempt_id": attempt_id,
+            "assessment_id": evaluation.assessment_id,
+            "idempotent": True,
+            "created_at": existing["created_at"],
+        }
+    raise IpcDomainError(
+        "CONFLICT_EVALUATION_MISMATCH",
+        f"Evaluation for attempt '{attempt_id}' already exists with differing content",
+    )
 
 
 class EvaluationService:
@@ -79,7 +89,7 @@ class EvaluationService:
         conn: sqlite3.Connection,
         session_service: SessionService,
         *,
-        wall_clock: Callable[[], str] = _utc_now_iso,
+        wall_clock: Callable[[], str] = utc_now_iso,
     ) -> None:
         self._conn = conn
         self._session_service = session_service
@@ -146,8 +156,10 @@ class EvaluationService:
                     f"does not match rubric objective_id '{criterion.objective_id}'",
                 )
             persisted = responses_by_question.get(result.question_id)
-            if persisted is None or persisted["response_status"] != result.response_status:
-                persisted_status = persisted["response_status"] if persisted is not None else None
+            persisted_status = (
+                persisted["response_status"] if persisted is not None else "UNANSWERED"
+            )
+            if persisted_status != result.response_status:
                 raise IpcDomainError(
                     "VALIDATION_ERROR",
                     f"Criterion '{result.criterion_id}' response_status "
@@ -170,8 +182,16 @@ class EvaluationService:
             )
 
         assessment = self._require_assessment(attempt["assessment_id"])
-        questionnaire = validate_questionnaire(json.loads(assessment["questionnaire_json"]))
-        rubric = validate_rubric(json.loads(assessment["rubric_json"]))
+        questionnaire = _validate_stored(
+            assessment["questionnaire_json"],
+            validate_questionnaire,
+            label="questionnaire",
+        )
+        rubric = _validate_stored(
+            assessment["rubric_json"],
+            validate_rubric,
+            label="rubric",
+        )
 
         response_rows = queries.list_attempt_responses(self._conn, attempt_id)
         responses_by_question = {row["question_id"]: row for row in response_rows}
@@ -194,23 +214,33 @@ class EvaluationService:
                         "question_id": question.id,
                         "objectives": list(question.objectives),
                         "response_status": row["response_status"],
-                        "payload": json.loads(raw_payload) if raw_payload is not None else None,
+                        "payload": (
+                            _decode_stored_json(
+                                raw_payload,
+                                label=f"response payload for '{question.id}'",
+                            )
+                            if raw_payload is not None
+                            else None
+                        ),
                     }
                 )
 
-        attempt_model = Attempt.model_validate(
-            {
-                "attempt_id": attempt["attempt_id"],
-                "assessment_id": attempt["assessment_id"],
-                "schema_version": attempt["schema_version"],
-                "workspace_id": attempt["workspace_id"],
-                "status": attempt["status"],
-                "accumulated_active_ns": attempt["accumulated_active_ns"],
-                "time_limit_ns": attempt["time_limit_ns"],
-                "wall_clock_duration_ns": attempt["wall_clock_duration_ns"],
-                "responses": responses,
-            }
-        )
+        try:
+            attempt_model = Attempt.model_validate(
+                {
+                    "attempt_id": attempt["attempt_id"],
+                    "assessment_id": attempt["assessment_id"],
+                    "schema_version": attempt["schema_version"],
+                    "workspace_id": attempt["workspace_id"],
+                    "status": attempt["status"],
+                    "accumulated_active_ns": attempt["accumulated_active_ns"],
+                    "time_limit_ns": attempt["time_limit_ns"],
+                    "wall_clock_duration_ns": attempt["wall_clock_duration_ns"],
+                    "responses": responses,
+                }
+            )
+        except ValidationError as exc:
+            raise IpcDomainError("CORRUPT", f"Stored attempt is corrupt: {exc}") from exc
         return {
             "attempt": attempt_model.model_dump(mode="json"),
             "rubric": rubric.model_dump(mode="json"),
@@ -229,7 +259,11 @@ class EvaluationService:
             )
 
         assessment = self._require_assessment(attempt["assessment_id"])
-        rubric = validate_rubric(json.loads(assessment["rubric_json"]))
+        rubric = _validate_stored(
+            assessment["rubric_json"],
+            validate_rubric,
+            label="rubric",
+        )
         response_rows = queries.list_attempt_responses(self._conn, attempt_id)
         self._validate_alignment(
             evaluation=evaluation,
@@ -238,37 +272,33 @@ class EvaluationService:
             response_rows=response_rows,
         )
 
-        with _write_transaction(self._conn):
-            existing = queries.get_evaluation_by_attempt_id(self._conn, attempt_id)
-            if existing is not None:
-                existing_eval = Evaluation.model_validate(json.loads(existing["evaluation_json"]))
-                if evaluations_equal(existing_eval, evaluation):
-                    return {
-                        "evaluation_id": existing["evaluation_id"],
-                        "attempt_id": attempt_id,
-                        "assessment_id": evaluation.assessment_id,
-                        "idempotent": True,
-                        "created_at": existing["created_at"],
-                    }
-                raise IpcDomainError(
-                    "CONFLICT_EVALUATION_MISMATCH",
-                    f"Evaluation for attempt '{attempt_id}' already exists with differing content",
-                )
+        try:
+            with write_transaction(self._conn):
+                existing = queries.get_evaluation_by_attempt_id(self._conn, attempt_id)
+                if existing is not None:
+                    return _resolve_existing_evaluation(existing, evaluation, attempt_id)
 
-            evaluation_id = _new_id("eval")
-            created_at = self._wall_clock()
-            queries.insert_evaluation(
-                self._conn,
-                evaluation_id=evaluation_id,
-                attempt_id=attempt_id,
-                assessment_id=evaluation.assessment_id,
-                evaluation_json=json.dumps(evaluation.model_dump(mode="json")),
-                created_at=created_at,
-            )
-            return {
-                "evaluation_id": evaluation_id,
-                "attempt_id": attempt_id,
-                "assessment_id": evaluation.assessment_id,
-                "idempotent": False,
-                "created_at": created_at,
-            }
+                evaluation_id = new_id("eval")
+                created_at = self._wall_clock()
+                queries.insert_evaluation(
+                    self._conn,
+                    evaluation_id=evaluation_id,
+                    attempt_id=attempt_id,
+                    assessment_id=evaluation.assessment_id,
+                    evaluation_json=json.dumps(evaluation.model_dump(mode="json")),
+                    created_at=created_at,
+                )
+                return {
+                    "evaluation_id": evaluation_id,
+                    "attempt_id": attempt_id,
+                    "assessment_id": evaluation.assessment_id,
+                    "idempotent": False,
+                    "created_at": created_at,
+                }
+        except sqlite3.IntegrityError as exc:
+            err = str(exc).lower()
+            if "evaluations.attempt_id" in err or "unique" in err:
+                existing = queries.get_evaluation_by_attempt_id(self._conn, attempt_id)
+                if existing is not None:
+                    return _resolve_existing_evaluation(existing, evaluation, attempt_id)
+            raise
