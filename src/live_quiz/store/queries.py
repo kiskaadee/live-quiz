@@ -612,6 +612,54 @@ def insert_interaction(
     )
 
 
+# --- Evaluations ---
+
+
+def get_evaluation_by_attempt_id(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+) -> dict[str, Any] | None:
+    """Fetch an evaluation row by its unique attempt_id, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT evaluation_id, attempt_id, assessment_id, evaluation_json, created_at
+        FROM evaluations
+        WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "evaluation_id": str(row[0]),
+        "attempt_id": str(row[1]),
+        "assessment_id": str(row[2]),
+        "evaluation_json": str(row[3]),
+        "created_at": str(row[4]),
+    }
+
+
+def insert_evaluation(
+    conn: sqlite3.Connection,
+    *,
+    evaluation_id: str,
+    attempt_id: str,
+    assessment_id: str,
+    evaluation_json: str,
+    created_at: str,
+) -> None:
+    """Insert a new evaluation row bound 1:1 to an attempt."""
+    conn.execute(
+        """
+        INSERT INTO evaluations (
+            evaluation_id, attempt_id, assessment_id, evaluation_json, created_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (evaluation_id, attempt_id, assessment_id, evaluation_json, created_at),
+    )
+
+
 # --- Status Queries ---
 
 
