@@ -2,7 +2,7 @@
 
 Unified local LMS (`lmsd` + `learningctl` + bundled SPA) and portable AI assessment skills.
 
-> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, and the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)) are implemented on `main`. `lmsd` and `learningctl` entrypoints, the FastAPI loopback server, the offline SPA, and `skills/` are next on the roadmap.
+> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)), and the private UDS IPC layer, core services, `lmsd` daemon skeleton, and `learningctl` CLI (`init`, `status`, offline `validate`, `catalog`, `observe`, `assessment register`/`list`; [PR #11](https://github.com/kiskaadee/live-quiz/pull/11)) are implemented on `main`. Session lifecycle and rubric gating (`#3`), debrief interactions/mastery/export (`#4`), the FastAPI loopback server and offline SPA (`#5`), systemd packaging (`M2`), and `skills/` (`M3`) are next on the roadmap.
 
 ## Overview
 
@@ -37,10 +37,12 @@ flowchart LR
 
 ```text
 src/live_quiz/
-  cli.py            # learningctl entrypoint (placeholder pending DEF-04)
-  daemon.py         # lmsd entrypoint (placeholder pending DEF-05)
+  cli.py            # learningctl CLI (init, status, validate, catalog, observe, assessment)
+  daemon.py         # lmsd daemon skeleton (startup checks, reconcile, private UDS server)
+  ipc/              # Private AF_UNIX length-prefixed JSON IPC protocol, server, and client
   schemas/          # Strict Pydantic v2 contracts and JSON Schema export
-  store/            # Unified SQLite store, migrations, health checks, reconcile, backups
+  services/         # Core daemon service handlers (workspaces, catalog, observe, register)
+  store/            # Unified SQLite store, queries, migrations, health checks, reconcile, backups
 schemas/            # Exported JSON Schemas (assessment contracts + schemas/cli/)
 docs/
   architecture.md           # Full system architecture specification
@@ -48,7 +50,7 @@ docs/
   learningctl.md            # Black-box CLI contract specification
   decisions/                # ADRs (0003-0005, 0008-0012 active)
 planning/           # Issue planning ledgers and follow-through notes
-tests/              # Contract and schema validation test suite
+tests/              # Contract, schema, store, IPC, service, daemon, and CLI test suite
 AGENTS.md           # Project tracking and engineering contract
 ```
 
@@ -66,7 +68,7 @@ uv run ruff check .
 uv run pyright
 ```
 
-`pyproject.toml` also defines `lmsd` and `learningctl` console scripts (currently placeholders).
+`pyproject.toml` exposes the `lmsd` and `learningctl` console scripts (currently covering daemon lifecycle, workspace, catalog, observation, offline validation, and assessment registration/listing; session, evaluation, debrief, and HTTP/SPA features are planned in `#3`–`#5`).
 
 ## Documentation
 

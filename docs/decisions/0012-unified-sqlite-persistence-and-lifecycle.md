@@ -46,7 +46,7 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
 - **`DEF-03`:** Optional session idle/disconnect pause-timeout mechanics.
-- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#2`–`#4`)*:** `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and read-only JSON export contract are specified in [`docs/learningctl.md`](../learningctl.md) and `schemas/cli/`.
+- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#3`–`#4`)*:** `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and read-only JSON export contract are specified in [`docs/learningctl.md`](../learningctl.md) and `schemas/cli/`.
 - **`DEF-05`:** Exact systemd `.timer` backup schedule, retention count, admin migrate/restore commands, and optional external off-host backup encryption/sync (`age`/`restic`).
 
 ## Alternatives Considered

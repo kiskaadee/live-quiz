@@ -31,7 +31,7 @@
   - Optional: `name`, `created_at` (ISO-8601 UTC timestamp, `YYYY-MM-DDTHH:MM:SS[.fff]Z`).
 - **Idempotency & Fail-Closed Rules:**
   - `learningctl init` in a directory whose `.learning-workspace` already holds a `workspace_id` validly registered in `lmsd` succeeds idempotently without mutating the file.
-  - A `.learning-workspace` containing an unknown or malformed `workspace_id` fails closed with `UNREGISTERED_WORKSPACE_MARKER` (never overwriting or falling back to a parent marker).
+  - A `.learning-workspace` containing an unknown or malformed `workspace_id` — or referencing a `workspace_id` registered at a different `root_path` (copied-marker safeguard returning structured recovery `details` in `src/live_quiz/services/core.py`) — fails closed with `UNREGISTERED_WORKSPACE_MARKER` (never overwriting or falling back to a parent marker).
   - `learningctl init` never silently creates or recreates a missing global DB (`NOT_PROVISIONED` / `MISSING_OR_LOCKED`).
 
 ---
@@ -70,7 +70,7 @@ Every `learningctl --json` command emits a single JSON object with required `cli
 | :--- | :--- | :--- | :--- |
 | `VALIDATION_ERROR` | `2` | Contract | Input JSON failed strict Pydantic (`extra="forbid"`, `strict=True`) or pair cross-validation. |
 | `UNSUPPORTED_SCHEMA_VERSION` | `3` | Contract | Questionnaire/rubric/marker declared an unsupported `schema_version` (`!= 1`). |
-| `UNREGISTERED_WORKSPACE_MARKER` | `4` | Workspace | `.learning-workspace` exists but contains an unknown or malformed `workspace_id`. |
+| `UNREGISTERED_WORKSPACE_MARKER` | `4` | Workspace | `.learning-workspace` exists but is malformed, references an unknown `workspace_id`, or references a `workspace_id` registered at a different `root_path`. |
 | `NOT_FOUND` | `5` | Domain | Referenced `assessment_id`, `attempt_id`, or `objective_id` does not exist. |
 | `ACTIVE_SESSION_EXISTS` | `6` | Session | Another quiz attempt is already `ACTIVE` daemon-wide (max 1 `ACTIVE`). |
 | `RUBRIC_ACCESS_BLOCKED` | `7` | Security Gate | Attempt is not terminal, or an `ACTIVE`/`PAUSED` attempt exists for that `assessment_id`. |
@@ -86,6 +86,10 @@ Every `learningctl --json` command emits a single JSON object with required `cli
 ---
 
 ## 4. Command Grammar Reference
+
+### Global Flags & Socket Override
+- **`--json`** — Emit a single JSON envelope (`cli_schema_version: 1`) on `stdout` for both success and error responses (including `argparse` validation errors).
+- **`--socket-path <path>`** — Override the `lmsd` AF_UNIX socket path for a single invocation. Defaults to `$LIVE_QUIZ_SOCKET_PATH` when set and non-whitespace, otherwise `~/.local/state/live-quiz/lmsd.sock`. Ignored by offline `validate`.
 
 ### 4.1 Workspace & Initialization
 - **`learningctl init [--name <name>] [--json]`**

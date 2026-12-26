@@ -26,7 +26,7 @@ Collapse the assessment engine and learning registry into a **single unified loc
 4. **Workspace Provenance, Host Provisioning & Fail-Closed DB Taxonomy:**
    - Workspaces are resolved strictly via the nearest-ancestor `.learning-workspace` marker file (`workspace_id`); `.git` directories are never used as an implicit workspace fallback.
    - One-time **host provisioning** (creating the dedicated OS service user, initializing the `0600` SQLite DB, and installing systemd/UDS access; exact unit specs in `DEF-05`) is separate from `learningctl init`; `init` registers a workspace and never silently recreates a missing global DB.
-   - Same-directory `learningctl init` is idempotent when `.learning-workspace` already exists and its `workspace_id` is validly registered in the global DB; unknown or malformed markers fail closed (`UNREGISTERED_WORKSPACE_MARKER`) without overwriting or bypassing to a parent marker.
+   - Same-directory `learningctl init` is idempotent when `.learning-workspace` already exists and its `workspace_id` is validly registered at that same `root_path` in the global DB; unknown, malformed, or copied markers referencing a `workspace_id` registered at a different `root_path` fail closed (`UNREGISTERED_WORKSPACE_MARKER`) without overwriting or bypassing to a parent marker (returning structured recovery `details` from `src/live_quiz/services/core.py`).
    - `learningctl status --all` MUST succeed even when invoked outside a `.learning-workspace` directory.
    - Daemon and DB failures fail closed into five deterministic categories: `NOT_PROVISIONED`, `MISSING_OR_LOCKED`, `CORRUPT`, `MIGRATION_REQUIRED`, and `UNSUPPORTED_SCHEMA`.
    - Schema mismatches fail closed with `MIGRATION_REQUIRED` and require an explicit admin migration command gated on a pre-migration verified SQLite backup ([ADR-0012](./0012-unified-sqlite-persistence-and-lifecycle.md)).
@@ -35,9 +35,9 @@ Collapse the assessment engine and learning registry into a **single unified loc
    - Privileged host provisioning, DB schema migration, and backup restore are excluded from agent-facing `learningctl` and confined to admin tooling.
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
-- **`DEF-03`:** Exact session capability token transport (launch-URL bootstrap to `HttpOnly` cookie vs. custom header), token entropy, HTTP error status codes, optional idle/disconnect pause-timeout mechanics, and offline `validate` CLI flags/output schema.
-- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#2`–`#4`)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
-- **`DEF-05`:** Exact systemd `.socket`/`.service`/`.timer` directives, UDS path/group/modes, private IPC wire framing, XDG runtime/state paths, admin migrate/restore tooling, and backup retention/external sync target.
+- **`DEF-03`:** Exact session capability token transport (launch-URL bootstrap to `HttpOnly` cookie vs. custom header), token entropy, HTTP error status codes, and optional idle/disconnect pause-timeout mechanics.
+- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#3`–`#4`)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
+- **`DEF-05`:** Exact systemd `.socket`/`.service`/`.timer` directives, UDS path/group/modes, XDG runtime/state paths, admin migrate/restore tooling, and backup retention/external sync target. *(Private UDS IPC wire framing — `ipc_version: 1`, 4-byte big-endian length prefix, 16 MiB cap — is implemented in `src/live_quiz/ipc/protocol.py`.)*
 
 ## Alternatives Considered
 - **Separate Unprivileged HTTP Worker Spawned per Quiz:** Rejected. Reintroduces subprocess lifecycle management, readiness handshakes, crash/orphan reconciliation, and cross-process state sync for minimal additional benefit under a single-learner local formative threat model.
