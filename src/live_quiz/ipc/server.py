@@ -8,6 +8,7 @@ import inspect
 import os
 import socket
 import stat
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,35 @@ from live_quiz.ipc.protocol import (
 from live_quiz.schemas import CliError
 
 IpcHandler = Callable[[IpcRequest], dict[str, Any] | Awaitable[dict[str, Any]]]
+
+
+_SQLITE_LOCK_TOKENS = ("locked", "busy", "readonly", "unable to open")
+_SQLITE_CORRUPT_TOKENS = ("malformed", "corrupt", "not a database", "disk image")
+
+
+def _map_sqlite_error(exc: Exception) -> CliError | None:
+    """Map SQLite exceptions to contract codes without importing sqlite3 in CLI clients."""
+    if "sqlite3" not in sys.modules:
+        return None
+    import sqlite3
+
+    # OperationalError subclasses DatabaseError, so check OperationalError first.
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return None
+    message = str(exc).lower()
+    if isinstance(exc, sqlite3.OperationalError) and any(
+        token in message for token in _SQLITE_LOCK_TOKENS
+    ):
+        return CliError(
+            code="MISSING_OR_LOCKED",
+            message="Database is missing, readonly, or locked",
+        )
+    if any(token in message for token in _SQLITE_CORRUPT_TOKENS):
+        return CliError(
+            code="CORRUPT",
+            message="Database appears to be corrupt",
+        )
+    return None
 
 
 def _ensure_private_parent(parent: Path) -> None:
@@ -78,24 +108,55 @@ class IpcServer:
         *,
         socket_mode: int = 0o600,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        io_timeout: float = 10.0,
+        max_concurrent_connections: int = 32,
     ) -> None:
+        if io_timeout <= 0:
+            raise ValueError("io_timeout must be positive")
+        if max_concurrent_connections < 1:
+            raise ValueError("max_concurrent_connections must be at least 1")
         self.socket_path = socket_path
         self._handler = handler
         self._socket_mode = socket_mode
         self._max_frame_bytes = max_frame_bytes
+        self._io_timeout = io_timeout
+        self._max_concurrent_connections = max_concurrent_connections
+        self._semaphore = asyncio.Semaphore(max_concurrent_connections)
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
-        """Create the private parent dir, bind the Unix socket, and enforce socket permissions."""
+        """Create the private (0o700) parent dir, bind the Unix socket, and enforce permissions.
+
+        The parent directory must remain owner-only (0o700) on POSIX. Binding also happens
+        under umask 0o177 before calling os.chmod() so the socket file is never briefly
+        accessible to other local users.
+        """
         _ensure_private_parent(self.socket_path.parent)
         _remove_stale_socket(self.socket_path)
-        self._server = await asyncio.start_unix_server(
-            self._handle_client,
-            path=str(self.socket_path),
-        )
-        # Why: Enforce owner-only socket access (0o600) so unprivileged local users cannot connect.
         if os.name == "posix":
-            os.chmod(self.socket_path, self._socket_mode)
+            # Why: Keep umask restrictive across start_unix_server() so the socket is created
+            # owner-only before chmod(); start_unix_server() binds synchronously before yielding
+            # in asyncio's single-threaded event loop.
+            previous_umask = os.umask(0o177)
+            try:
+                self._server = await asyncio.start_unix_server(
+                    self._handle_client,
+                    path=str(self.socket_path),
+                )
+            finally:
+                os.umask(previous_umask)
+        else:
+            self._server = await asyncio.start_unix_server(
+                self._handle_client,
+                path=str(self.socket_path),
+            )
+        try:
+            # Why: Enforce owner-only socket access (0o600) against other local users.
+            if os.name == "posix":
+                os.chmod(self.socket_path, self._socket_mode)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         """Close the listening server and remove the Unix socket file."""
@@ -106,22 +167,41 @@ class IpcServer:
             await server.wait_closed()
         self.socket_path.unlink(missing_ok=True)
 
+    def _encode_response(self, response: IpcResponse) -> bytes:
+        """Serialize and frame a response, returning a bounded error frame if oversized."""
+        payload = response.model_dump_json().encode("utf-8")
+        try:
+            return encode_frame(payload, max_bytes=self._max_frame_bytes)
+        except ValueError:
+            fallback = IpcResponse(
+                ok=False,
+                error=CliError(
+                    code="VALIDATION_ERROR",
+                    message="IPC response exceeds maximum frame size",
+                ),
+            )
+            return encode_frame(
+                fallback.model_dump_json().encode("utf-8"),
+                max_bytes=self._max_frame_bytes,
+            )
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            response = await self._dispatch_connection(reader)
-            payload = response.model_dump_json().encode("utf-8")
-            frame = encode_frame(payload, max_bytes=self._max_frame_bytes)
-            writer.write(frame)
-            await writer.drain()
+            async with self._semaphore:
+                response = await self._dispatch_connection(reader)
+                frame = self._encode_response(response)
+                writer.write(frame)
+                await asyncio.wait_for(writer.drain(), timeout=self._io_timeout)
         except (
             asyncio.IncompleteReadError,
             BrokenPipeError,
             ConnectionResetError,
             OSError,
+            TimeoutError,
             ValueError,
         ):
             return
@@ -132,7 +212,10 @@ class IpcServer:
 
     async def _dispatch_connection(self, reader: asyncio.StreamReader) -> IpcResponse:
         try:
-            raw_request = await read_frame(reader, max_bytes=self._max_frame_bytes)
+            raw_request = await asyncio.wait_for(
+                read_frame(reader, max_bytes=self._max_frame_bytes),
+                timeout=self._io_timeout,
+            )
         except ValueError as exc:
             return IpcResponse(
                 ok=False,
@@ -156,7 +239,10 @@ class IpcServer:
                 data = result
         except IpcDomainError as exc:
             return IpcResponse(ok=False, error=exc.to_cli_error())
-        except Exception:
+        except Exception as exc:
+            mapped_error = _map_sqlite_error(exc)
+            if mapped_error is not None:
+                return IpcResponse(ok=False, error=mapped_error)
             # Why: Never leak internal exception messages or tracebacks to IPC callers.
             return IpcResponse(
                 ok=False,

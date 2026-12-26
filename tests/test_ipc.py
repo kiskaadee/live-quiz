@@ -6,12 +6,16 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import stat
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
+
 from live_quiz.ipc import (
     MAX_FRAME_BYTES,
     IpcDomainError,
@@ -24,9 +28,7 @@ from live_quiz.ipc import (
     send_request,
     write_frame_sync,
 )
-from pydantic import ValidationError
-
-from live_quiz.schemas.cli_contracts import CliError, exit_code_for_error
+from live_quiz.schemas.cli_contracts import CliError
 
 
 def _send_raw_frame(socket_path: Path, payload: bytes, *, timeout: float = 5.0) -> IpcResponse:
@@ -39,21 +41,36 @@ def _send_raw_frame(socket_path: Path, payload: bytes, *, timeout: float = 5.0) 
     return IpcResponse.model_validate_json(raw_response)
 
 
-def test_ipc_domain_error_exit_code_matches_cli_contract() -> None:
-    validation_err = IpcDomainError("VALIDATION_ERROR", "bad input", {"field": "method"})
-    assert validation_err.code == "VALIDATION_ERROR"
-    assert validation_err.message == "bad input"
-    assert validation_err.details == {"field": "method"}
-    assert validation_err.exit_code == 2
-    assert validation_err.exit_code == exit_code_for_error("VALIDATION_ERROR")
+# Independent exit-code contract table from docs/learningctl.md §3.
+EXPECTED_EXIT_CODES: list[tuple[Any, int]] = [
+    ("VALIDATION_ERROR", 2),
+    ("UNSUPPORTED_SCHEMA_VERSION", 3),
+    ("UNREGISTERED_WORKSPACE_MARKER", 4),
+    ("NOT_FOUND", 5),
+    ("ACTIVE_SESSION_EXISTS", 6),
+    ("RUBRIC_ACCESS_BLOCKED", 7),
+    ("CONFLICT_EVALUATION_MISMATCH", 8),
+    ("WORKSPACE_NOT_FOUND", 9),
+    ("NOT_PROVISIONED", 10),
+    ("MISSING_OR_LOCKED", 11),
+    ("CORRUPT", 12),
+    ("MIGRATION_REQUIRED", 13),
+    ("UNSUPPORTED_SCHEMA", 14),
+    ("INVALID_STATE_TRANSITION", 15),
+]
 
-    not_found_err = IpcDomainError("NOT_FOUND", "missing item")
-    assert not_found_err.details is None
-    assert not_found_err.exit_code == 5
-    assert not_found_err.exit_code == exit_code_for_error("NOT_FOUND")
 
-    locked_err = IpcDomainError("MISSING_OR_LOCKED", "daemon offline")
-    assert locked_err.exit_code == exit_code_for_error("MISSING_OR_LOCKED")
+@pytest.mark.parametrize(("code", "expected_exit"), EXPECTED_EXIT_CODES)
+def test_ipc_domain_error_exit_code_matches_cli_contract(code: Any, expected_exit: int) -> None:
+    err = IpcDomainError(code, "error message", {"ctx": code})
+    assert err.code == code
+    assert err.message == "error message"
+    assert err.details == {"ctx": code}
+    assert err.exit_code == expected_exit
+
+    err_no_details = IpcDomainError(code, "no details")
+    assert err_no_details.details is None
+    assert err_no_details.exit_code == expected_exit
 
 
 def test_ipc_request_and_response_enforce_invariants() -> None:
@@ -272,4 +289,366 @@ def test_send_request_missing_socket_raises_missing_or_locked(tmp_path: Path) ->
     with pytest.raises(IpcDomainError) as exc_info:
         send_request(missing_socket, "health.ping")
     assert exc_info.value.code == "MISSING_OR_LOCKED"
-    assert exc_info.value.exit_code == exit_code_for_error("MISSING_OR_LOCKED")
+    assert exc_info.value.exit_code == 11
+
+
+@pytest.mark.parametrize("size", [0, 1, 64, 65])
+def test_encode_and_read_frame_size_boundaries(size: int) -> None:
+    max_bytes = 64
+    payload = b"a" * size
+
+    if size == 0 or size > max_bytes:
+        with pytest.raises(ValueError):
+            encode_frame(payload, max_bytes=max_bytes)
+
+        async def _read_invalid() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_data(struct.pack(">I", size) + payload)
+            reader.feed_eof()
+            await read_frame(reader, max_bytes=max_bytes)
+
+        with pytest.raises(ValueError):
+            asyncio.run(_read_invalid())
+    else:
+        frame = encode_frame(payload, max_bytes=max_bytes)
+        assert frame[:4] == struct.pack(">I", size)
+        assert frame[4:] == payload
+
+        async def _read_valid() -> bytes:
+            reader = asyncio.StreamReader()
+            reader.feed_data(frame)
+            reader.feed_eof()
+            return await read_frame(reader, max_bytes=max_bytes)
+
+        assert asyncio.run(_read_valid()) == payload
+
+
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        b"",
+        b"\x00\x00",
+        struct.pack(">I", 10) + b"abcd",
+    ],
+    ids=["empty-stream", "truncated-header", "truncated-body"],
+)
+def test_read_frame_sync_raises_eof_on_incomplete_stream(raw_bytes: bytes) -> None:
+    left, right = socket.socketpair()
+    try:
+        if raw_bytes:
+            left.sendall(raw_bytes)
+        left.shutdown(socket.SHUT_WR)
+        with pytest.raises(EOFError):
+            read_frame_sync(right, max_bytes=64)
+    finally:
+        left.close()
+        right.close()
+
+
+@pytest.mark.parametrize("declared_length", [0, 65], ids=["zero-length", "oversize"])
+def test_read_frame_sync_rejects_invalid_frame_lengths(declared_length: int) -> None:
+    left, right = socket.socketpair()
+    try:
+        left.sendall(struct.pack(">I", declared_length))
+        left.shutdown(socket.SHUT_WR)
+        with pytest.raises(ValueError):
+            read_frame_sync(right, max_bytes=64)
+    finally:
+        left.close()
+        right.close()
+
+
+def test_ipc_server_times_out_stalled_client(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"ok_method": request.method}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler, io_timeout=0.15)
+        await server.start()
+        try:
+            stalled_reader, stalled_writer = await asyncio.open_unix_connection(str(socket_path))
+            try:
+                start = time.monotonic()
+                # Send only half of the 4-byte length prefix and stall.
+                stalled_writer.write(b"\x00\x00")
+                await stalled_writer.drain()
+                remaining = await asyncio.wait_for(stalled_reader.read(), timeout=1.5)
+                elapsed = time.monotonic() - start
+                assert remaining == b""
+                assert elapsed < 1.0
+            finally:
+                stalled_writer.close()
+                await stalled_writer.wait_closed()
+
+            follow_up = await asyncio.to_thread(send_request, socket_path, "health.ping")
+            assert follow_up == {"ok_method": "health.ping"}
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_ipc_server_bounds_concurrent_connections(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+    max_concurrent = 2
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _run() -> None:
+        nonlocal in_flight, max_in_flight
+        two_entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _handler(request: IpcRequest) -> dict[str, Any]:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            if in_flight > max_in_flight:
+                max_in_flight = in_flight
+            if in_flight >= max_concurrent:
+                two_entered.set()
+            try:
+                await release.wait()
+                return {"echo": request.method}
+            finally:
+                in_flight -= 1
+
+        server = IpcServer(
+            socket_path,
+            _handler,
+            io_timeout=2.0,
+            max_concurrent_connections=max_concurrent,
+        )
+        await server.start()
+        try:
+            tasks = [
+                asyncio.create_task(asyncio.to_thread(send_request, socket_path, f"req.{i}"))
+                for i in range(5)
+            ]
+            await asyncio.wait_for(two_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            assert in_flight == max_concurrent
+            assert max_in_flight == max_concurrent
+            release.set()
+            results = await asyncio.gather(*tasks)
+            assert results == [{"echo": f"req.{i}"} for i in range(5)]
+            assert max_in_flight <= max_concurrent
+        finally:
+            release.set()
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_code", "expected_exit"),
+    [
+        (sqlite3.OperationalError("database is locked"), "MISSING_OR_LOCKED", 11),
+        (
+            sqlite3.OperationalError("attempt to write a readonly database"),
+            "MISSING_OR_LOCKED",
+            11,
+        ),
+        (sqlite3.DatabaseError("database disk image is malformed"), "CORRUPT", 12),
+        (sqlite3.DatabaseError("file is not a database"), "CORRUPT", 12),
+    ],
+)
+def test_ipc_server_maps_sqlite_errors_to_contract_codes(
+    tmp_path: Path,
+    exc: Exception,
+    expected_code: str,
+    expected_exit: int,
+) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        raise exc
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler)
+        await server.start()
+        try:
+            with pytest.raises(IpcDomainError) as exc_info:
+                await asyncio.to_thread(send_request, socket_path, "db.op")
+            assert exc_info.value.code == expected_code
+            assert exc_info.value.exit_code == expected_exit
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX chmod semantics required")
+def test_ipc_server_start_cleans_up_when_chmod_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    socket_path = tmp_path / "run" / "lmsd.sock"
+    real_chmod = os.chmod
+
+    def _failing_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == socket_path:
+            raise PermissionError("chmod failed")
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr("live_quiz.ipc.server.os.chmod", _failing_chmod)
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"ok": True}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler)
+        orig_stop = server.stop
+        stop_calls = 0
+
+        async def _spy_stop() -> None:
+            nonlocal stop_calls
+            stop_calls += 1
+            await orig_stop()
+
+        monkeypatch.setattr(server, "stop", _spy_stop)
+        try:
+            with pytest.raises(PermissionError, match="chmod failed"):
+                await server.start()
+            assert stop_calls == 1
+            assert not socket_path.exists()
+        finally:
+            if stop_calls == 0:
+                await orig_stop()
+
+    asyncio.run(_run())
+
+
+def test_ipc_server_returns_validation_error_for_oversized_response(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"blob": "x" * 1024}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler, max_frame_bytes=256)
+        await server.start()
+        try:
+            with pytest.raises(IpcDomainError) as exc_info:
+                await asyncio.to_thread(
+                    send_request,
+                    socket_path,
+                    "blob.get",
+                    max_frame_bytes=256,
+                )
+            err = exc_info.value
+            assert err.code == "VALIDATION_ERROR"
+            assert err.exit_code == 2
+            assert "maximum frame size" in err.message.lower() or (
+                "frame" in err.message.lower() and "max" in err.message.lower()
+            )
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_ipc_server_refuses_regular_file_collision(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+    sentinel = b"existing regular file"
+    socket_path.write_bytes(sentinel)
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"ok": True}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler)
+        with pytest.raises(IpcDomainError) as exc_info:
+            await server.start()
+        assert exc_info.value.code == "MISSING_OR_LOCKED"
+        assert exc_info.value.exit_code == 11
+
+    asyncio.run(_run())
+    assert socket_path.exists()
+    assert socket_path.read_bytes() == sentinel
+
+
+def test_ipc_server_removes_stale_unix_socket(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+    stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale_sock.bind(str(socket_path))
+    stale_sock.close()
+    assert stat.S_ISSOCK(socket_path.lstat().st_mode)
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"recovered": True}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler)
+        await server.start()
+        try:
+            data = await asyncio.to_thread(send_request, socket_path, "health.ping")
+            assert data == {"recovered": True}
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+    assert not socket_path.exists()
+
+
+def test_ipc_server_refuses_live_listener_socket(tmp_path: Path) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"alive": True}
+
+    async def _run() -> None:
+        live_server = IpcServer(socket_path, _handler)
+        await live_server.start()
+        try:
+            duplicate_server = IpcServer(socket_path, _handler)
+            with pytest.raises(IpcDomainError) as exc_info:
+                await duplicate_server.start()
+            assert exc_info.value.code == "MISSING_OR_LOCKED"
+            assert exc_info.value.exit_code == 11
+            assert socket_path.exists()
+            assert await asyncio.to_thread(send_request, socket_path, "health.ping") == {
+                "alive": True
+            }
+        finally:
+            await live_server.stop()
+
+    asyncio.run(_run())
+
+
+def test_send_request_surfaces_corrupt_error_response(tmp_path: Path) -> None:
+    socket_path = tmp_path / "corrupt.sock"
+    response_payload = (
+        IpcResponse(
+            ok=False,
+            error=CliError(code="CORRUPT", message="db header corrupt", details={"page": 0}),
+        )
+        .model_dump_json()
+        .encode("utf-8")
+    )
+
+    async def _serve_once(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await read_frame(reader)
+            writer.write(encode_frame(response_payload))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def _run() -> None:
+        server = await asyncio.start_unix_server(_serve_once, path=str(socket_path))
+        try:
+            with pytest.raises(IpcDomainError) as exc_info:
+                await asyncio.to_thread(send_request, socket_path, "db.check")
+            err = exc_info.value
+            assert err.code == "CORRUPT"
+            assert err.exit_code == 12
+            assert err.message == "db header corrupt"
+            assert err.details == {"page": 0}
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
