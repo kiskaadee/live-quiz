@@ -1,0 +1,324 @@
+{
+  "$defs": {
+    "CriterionEvaluation": {
+      "additionalProperties": false,
+      "description": "Evidence-first diagnostic evaluation for a single rubric criterion.",
+      "properties": {
+        "attainment": {
+          "enum": [
+            "COMPLETE",
+            "PARTIAL",
+            "INSUFFICIENT",
+            "NO_EVIDENCE"
+          ],
+          "title": "Attainment",
+          "type": "string"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        },
+        "criterion_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Criterion Id",
+          "type": "string"
+        },
+        "debrief_probes": {
+          "items": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Debrief Probes",
+          "type": "array"
+        },
+        "draft_provenance_disclosed": {
+          "title": "Draft Provenance Disclosed",
+          "type": "boolean"
+        },
+        "failure_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "CONCEPTUAL",
+                "LOGICAL",
+                "SYNTACTIC",
+                "OMISSION",
+                "REGRESSION"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Mode"
+        },
+        "misconception_hypothesis": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Misconception Hypothesis"
+        },
+        "objective_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Objective Id",
+          "type": "string"
+        },
+        "question_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "response_status": {
+          "enum": [
+            "SUBMITTED",
+            "DRAFT",
+            "UNANSWERED"
+          ],
+          "title": "Response Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "question_id",
+        "objective_id",
+        "response_status",
+        "attainment",
+        "draft_provenance_disclosed",
+        "debrief_probes"
+      ],
+      "title": "CriterionEvaluation",
+      "type": "object"
+    },
+    "DebriefCheckpoint": {
+      "additionalProperties": false,
+      "description": "Lightweight structured debrief progress checkpoint (never full chat transcripts).",
+      "properties": {
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "open_probes": {
+          "items": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Open Probes",
+          "type": "array"
+        },
+        "stage": {
+          "enum": [
+            "OVERVIEW",
+            "REFLECTION",
+            "CONSOLIDATION"
+          ],
+          "title": "Stage",
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Summary",
+          "type": "string"
+        },
+        "updated_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "stage",
+        "summary",
+        "open_probes",
+        "updated_at"
+      ],
+      "title": "DebriefCheckpoint",
+      "type": "object"
+    },
+    "Evaluation": {
+      "additionalProperties": false,
+      "description": "Context-isolated post-hoc evaluation bound 1:1 to attempt_id (evaluation.json).",
+      "properties": {
+        "assessment_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Assessment Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "criterion_results": {
+          "items": {
+            "$ref": "#/$defs/CriterionEvaluation"
+          },
+          "minItems": 1,
+          "title": "Criterion Results",
+          "type": "array"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "assessment_id",
+        "schema_version",
+        "criterion_results"
+      ],
+      "title": "Evaluation",
+      "type": "object"
+    },
+    "InteractionSummary": {
+      "additionalProperties": false,
+      "description": "Summary of a 1:1 post-attempt interaction returned by learningctl status.",
+      "properties": {
+        "abandoned_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Abandoned At"
+        },
+        "assessment_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Assessment Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "deferred_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deferred At"
+        },
+        "disposition": {
+          "enum": [
+            "OPEN",
+            "CONSOLIDATED",
+            "ABANDONED"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "sub_phase": {
+          "anyOf": [
+            {
+              "enum": [
+                "awaiting_evaluation",
+                "awaiting_debrief"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sub Phase"
+        },
+        "workspace_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Workspace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "assessment_id",
+        "workspace_id",
+        "disposition"
+      ],
+      "title": "InteractionSummary",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Full debrief view returned by learningctl interaction show --attempt-id <id>.",
+  "properties": {
+    "checkpoint": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DebriefCheckpoint"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "evaluation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Evaluation"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "interaction": {
+      "$ref": "#/$defs/InteractionSummary"
+    }
+  },
+  "required": [
+    "interaction"
+  ],
+  "title": "InteractionDetail",
+  "type": "object"
+}

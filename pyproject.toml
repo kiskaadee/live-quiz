@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "live-quiz"
+version = "0.1.0"
+description = "Unified local LMS (lmsd + learningctl + SPA) and portable AI assessment skills"
+readme = "README.md"
+license = "Unlicense"
+license-files = ["LICENSE"]
+authors = [{ name = "kiskaadee", email = "fcortesbio@gmail.com" }]
+requires-python = ">=3.11"
+keywords = ["lms", "assessment", "quiz", "sqlite", "fastapi", "ai-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Education",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "pydantic>=2.10,<3.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/kiskaadee/live-quiz"
+Repository = "https://github.com/kiskaadee/live-quiz"
+Issues = "https://github.com/kiskaadee/live-quiz/issues"
+
+[project.scripts]
+lmsd = "live_quiz.daemon:main"
+learningctl = "live_quiz.cli:main"
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23,<5.0",
+    "pyright>=1.1.390",
+    "pytest>=8.3,<9.0",
+    "ruff>=0.8,<1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/live_quiz"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+include = ["src", "tests"]

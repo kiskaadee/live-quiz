@@ -1,0 +1,126 @@
+{
+  "$defs": {
+    "AttainmentLevels": {
+      "additionalProperties": false,
+      "description": "Observable criteria definitions for each rubric attainment level.",
+      "properties": {
+        "COMPLETE": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Complete",
+          "type": "string"
+        },
+        "INSUFFICIENT": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Insufficient",
+          "type": "string"
+        },
+        "PARTIAL": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Partial",
+          "type": "string"
+        }
+      },
+      "required": [
+        "COMPLETE",
+        "PARTIAL",
+        "INSUFFICIENT"
+      ],
+      "title": "AttainmentLevels",
+      "type": "object"
+    },
+    "RubricCriterion": {
+      "additionalProperties": false,
+      "description": "Single deterministic grading criterion mapped to a question and objective.",
+      "properties": {
+        "attainment_levels": {
+          "$ref": "#/$defs/AttainmentLevels"
+        },
+        "criterion_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Criterion Id",
+          "type": "string"
+        },
+        "expected_answer": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Expected Answer",
+          "type": "string"
+        },
+        "failure_modes": {
+          "items": {
+            "enum": [
+              "CONCEPTUAL",
+              "LOGICAL",
+              "SYNTACTIC",
+              "OMISSION",
+              "REGRESSION"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Failure Modes",
+          "type": "array"
+        },
+        "misconception_signatures": {
+          "items": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Misconception Signatures",
+          "type": "array"
+        },
+        "objective_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Objective Id",
+          "type": "string"
+        },
+        "question_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Question Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "question_id",
+        "objective_id",
+        "expected_answer",
+        "attainment_levels",
+        "failure_modes",
+        "misconception_signatures"
+      ],
+      "title": "RubricCriterion",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Private evaluation contract (rubric.json).",
+  "properties": {
+    "criteria": {
+      "items": {
+        "$ref": "#/$defs/RubricCriterion"
+      },
+      "minItems": 1,
+      "title": "Criteria",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "criteria"
+  ],
+  "title": "Rubric",
+  "type": "object"
+}

@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "CliError": {
+      "additionalProperties": false,
+      "description": "Structured error object nested inside CliErrorEnvelope.",
+      "properties": {
+        "code": {
+          "enum": [
+            "VALIDATION_ERROR",
+            "UNSUPPORTED_SCHEMA_VERSION",
+            "UNREGISTERED_WORKSPACE_MARKER",
+            "NOT_FOUND",
+            "ACTIVE_SESSION_EXISTS",
+            "RUBRIC_ACCESS_BLOCKED",
+            "CONFLICT_EVALUATION_MISMATCH",
+            "WORKSPACE_NOT_FOUND",
+            "NOT_PROVISIONED",
+            "MISSING_OR_LOCKED",
+            "CORRUPT",
+            "MIGRATION_REQUIRED",
+            "UNSUPPORTED_SCHEMA",
+            "INVALID_STATE_TRANSITION"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "details": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Details"
+        },
+        "message": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "CliError",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Standardized error envelope emitted by every learningctl --json command.",
+  "properties": {
+    "cli_schema_version": {
+      "const": 1,
+      "title": "Cli Schema Version",
+      "type": "integer"
+    },
+    "command": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Command",
+      "type": "string"
+    },
+    "error": {
+      "$ref": "#/$defs/CliError"
+    },
+    "ok": {
+      "const": false,
+      "title": "Ok",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "cli_schema_version",
+    "ok",
+    "command",
+    "error"
+  ],
+  "title": "CliErrorEnvelope",
+  "type": "object"
+}

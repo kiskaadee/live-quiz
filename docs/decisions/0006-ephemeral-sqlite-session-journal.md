@@ -1,7 +1,10 @@
 # ADR-0006: Ephemeral SQLite Session Journal & Recovery
 
-- Status: Accepted
+- Status: Superseded by [ADR-0012](./0012-unified-sqlite-persistence-and-lifecycle.md) (2026-12-11)
 - Date: 2026-11-10
+
+> [!NOTE]
+> **Superseded:** On 2026-12-11, separate ephemeral per-attempt SQLite WAL journals and `flock` lockfiles were collapsed into `lmsd`'s single unified SQLite database with strict logical table separation. Active and paused attempts now persist directly in the unified DB and reference their immutable `assessment_id` natively; monotonic active-time accounting and pause/resume durability invariants carry forward into [ADR-0012](./0012-unified-sqlite-persistence-and-lifecycle.md). The original historical record is preserved below.
 
 ## Context
 During an assessment, the application must withstand interruptions (unexpected process kills via `SIGKILL`, system sleep, power failure, or tab refresh) without losing acknowledged answers or unsubmitted drafts. Furthermore, learners need an explicit **Pause / Resume** control to handle real-life interruptions without keeping a local server process running for hours.

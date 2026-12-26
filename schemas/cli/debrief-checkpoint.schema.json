@@ -1,0 +1,50 @@
+{
+  "additionalProperties": false,
+  "description": "Lightweight structured debrief progress checkpoint (never full chat transcripts).",
+  "properties": {
+    "attempt_id": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Attempt Id",
+      "type": "string"
+    },
+    "open_probes": {
+      "items": {
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "title": "Open Probes",
+      "type": "array"
+    },
+    "stage": {
+      "enum": [
+        "OVERVIEW",
+        "REFLECTION",
+        "CONSOLIDATION"
+      ],
+      "title": "Stage",
+      "type": "string"
+    },
+    "summary": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Summary",
+      "type": "string"
+    },
+    "updated_at": {
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+      "title": "Updated At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "attempt_id",
+    "stage",
+    "summary",
+    "open_probes",
+    "updated_at"
+  ],
+  "title": "DebriefCheckpoint",
+  "type": "object"
+}

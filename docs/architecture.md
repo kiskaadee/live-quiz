@@ -1,272 +1,174 @@
-# Interactive Assessment System Architecture Specification
+# Unified Local LMS & Interactive Assessment Architecture Specification
 
-**Product Name:** `live-quiz`  
-**Repository:** `/home/kiskaadee/Projects/active/live-quiz`  
-**Status:** Approved Architectural Baseline  
+**Repository:** `live-quiz`  
+**Products:** Unified Local LMS (`lmsd` daemon + `learningctl` CLI + bundled SPA + offline `validate`) & Reference Skills Collection (`skills/`)  
+**Status:** Architecture Baseline ([Decision Index](./decisions/README.md): [ADR-0003](./decisions/0003-static-code-challenges.md)–[0005](./decisions/0005-python-fastapi-vite-stack.md), [ADR-0008](./decisions/0008-two-product-repository-architecture.md)–[0012](./decisions/0012-unified-sqlite-persistence-and-lifecycle.md))
 
 ---
 
 ## 1. Problem Definition & Core Intent
 
-Conversational AI tutoring in typical chat interfaces lacks a stable, invariant assessment contract. During freeform dialogues, each response mutates conversational context, leading to prompt drift, non-deterministic difficulty adjustments, and conversational generosity. Tutors cannot reliably measure performance against an uncompromised standard because the measurement instrument itself shifts in response to learner struggle.
+Conversational AI tutoring in chat interfaces lacks an invariant assessment contract. During freeform dialogues, each response mutates conversational context, leading to prompt drift, non-deterministic difficulty adjustments, and conversational generosity. Tutors cannot reliably measure performance against an uncompromised standard because the measurement instrument shifts in response to learner struggle.
 
-`live-quiz` resolves this by decoupling **pedagogical authoring and evaluation** (handled by AI agent workflows) from **runtime assessment administration** (handled by a lightweight, deterministic application).
+This system resolves that by decoupling **pedagogical authoring, evaluation, and Socratic debriefing** (handled by portable AI agent skills in `skills/`) from **assessment persistence, administration, and longitudinal mastery state** (handled by an AI-agnostic **unified local LMS**: `lmsd` + `learningctl` + bundled SPA).
 
+```mermaid
+flowchart TD
+    subgraph Skills["Portable Reference Skills (skills/)"]
+        LO["learning-objectives"]
+        QD["quiz-designer"]
+        TU["tutor (3-Stage Socratic Debrief)"]
+        EV["quiz-evaluator (Context-Isolated)"]
+    end
+
+    VAL["Offline validate (Pydantic strict + extra=forbid)"]
+    CTL["learningctl CLI (Black-Box, --json)"]
+
+    subgraph LMS["Unified Local LMS Daemon (lmsd — Dedicated OS Service User)"]
+        IPC["Private Typed UDS IPC\n(Rubric State Gate per terminal attempt_id)"]
+        DB[("Single Stdlib SQLite DB (WAL, 0600, FKs ON)\n• Global Competencies/Objectives + Immutable (Q, R)\n• Active/Paused Attempts (max 1 ACTIVE)\n• Pre-Consolidation Payloads (OPEN / ABANDONED)\n• Canonical CONSOLIDATED Ledger & Observations")]
+        HTTP["Static Token-Gated Loopback HTTP\n(127.0.0.1 / ::1, Session Capability Token, CSP,\nPublic Questionnaire DTOs Only)"]
+        BKP["Verified SQLite Online Backups\n(systemd .timer / pre-migration, quick_check)"]
+    end
+
+    SPA["Learner Browser SPA (Vite Plus / KaTeX / Mermaid / CodeMirror)"]
+
+    QD -->|"Schema check"| VAL
+    LO & QD & TU & EV -->|"Narrow CLI only"| CTL
+    CTL --> IPC
+    IPC --> DB
+    DB --- BKP
+    DB -->|"Active Session Public Q DTOs"| HTTP
+    HTTP <-->|"Answers & Submit"| SPA
 ```
-               [ Learning Context / Instruction ]
-                                │
-                                ▼
-                   [ External Learning System ]
-     ┌───────────────────────────────────────────────────────┐
-     │ • Canonical Catalog (Competencies, Objectives, IDs)   │
-     │ • Learner History (Observations, Contexts, Evidence)  │◄────────────┐
-     └───────────────────────────────────────────────────────┘             │
-                                │                                          │
-                                ▼                                          │
-                  `learning-objectives` / `tutor`                          │
-               (Candidate search & contextual scoping)                     │
-                                │                                          │
-                                ▼ (Assessment Milestone & Learner Consent) │
-                        Assessment Brief                                   │
-                                │                                          │
-                                ▼                                          │
-                      `quiz-designer` Skill                                │
-                                │                                          │
-               ┌────────────────┴────────────────┐                         │
-               ▼                                 ▼                         │
-     `questionnaire.json`                  `rubric.json`                   │
-     (Public Presentation                  (Private Evaluation             │
-      + Canonical Objective Refs)           + Deterministic Obj Mappings)  │
-               │                                 │                         │
-               ▼                                 │                         │
-     [ `live-quiz` Engine ]                      │                         │
-     • Standalone Local Web App                  │                         │
-     • Zero LLM at runtime                       │                         │
-     • Ephemeral SQLite Journal                  │                         │
-     • Authoritative Server Timer                │                         │
-     • Structural Traceability of Obj Refs       │                         │
-               │                                 │                         │
-               │ (Atomic Export attempt.json)    │                         │
-               ▼                                 ▼                         │
-        `attempt.json`  ──────────────►  [ `quiz-evaluator` Skill ]        │
-     (Preserves Question-to-Objective            │ (Deterministic          │
-      Response Mappings Verbatim)                ▼  Correlation)           │
-                                         `evaluation.json`                 │
-                                                 │                         │
-                                                 ▼                         │
-                                           [ `tutor` Skill ]               │
-                                       (3-Stage Socratic Debrief)          │
-                                                 │                         │
-                                ┌────────────────┴────────────────┐        │
-                                ▼                                 ▼        │
-                    [ Cognitive Consolidation ]        (Logs Observations  │
-                   (Selective Project Docs Only)        & Evidence) ───────┘
-```
+
 ---
 
 ## 2. System Responsibilities & Boundaries
 
-The repository distributes two decoupled products:
-1. **The Assessment Engine (`live-quiz`):** An AI-agnostic CLI and web application that administers an assessment, tracks timing, preserves drafts, enforces a blind pass, and publishes standardized attempt artifacts.
-2. **The Reference Skills Collection (`skills/`):** Five portable agent skills (`learning-objectives`, `quiz-designer`, `live-quiz`, `quiz-evaluator`, and `tutor`) demonstrating how any AI agent environment can create, run, and interpret assessments.
+Per [ADR-0008](./decisions/0008-two-product-repository-architecture.md) and [ADR-0010](./decisions/0010-unified-local-lms-service.md), the repository distributes two decoupled products:
 
-### Component Boundaries
+1. **The Unified Local LMS (`lmsd` + `learningctl` + bundled SPA + offline `validate`):** An AI-agnostic local assessment engine and SQLite learning registry running on Linux. It owns the global competency/objective catalog, immutable `(questionnaire.json, rubric.json)` pairs—hereafter **`(Q, R)`**—workspace provenance, active quiz sessions, server-authoritative monotonic timing, pre-consolidation records, canonical mastery consolidation, and verified SQLite online backups.
+2. **The Reference Skills Collection (`skills/`):** Four portable markdown agent skills (`learning-objectives`, `quiz-designer`, `quiz-evaluator`, `tutor`) that interact with `lmsd` strictly through the black-box `learningctl` CLI ([ADR-0009](./decisions/0009-modular-portable-reference-skills.md)).
+
+### 2.1 Component Boundaries
 
 | Component | Responsibility | Inputs | Outputs | Core Invariants |
 | :--- | :--- | :--- | :--- | :--- |
-| **`learning-objectives`** | Formulates observable, assessable competencies; searches external catalog to propose new records and relationships. | Topic / Goals / Context, Registry candidates | Proposed objectives & evidence criteria | Does not assume mastery; canonical identity established by registry; separates intention from demonstration. |
-| **`quiz-designer`** | Compiles an approved Assessment Brief into public and private contracts. | Assessment Brief, Learner history | `questionnaire.json`, `rubric.json` | Max 3-question chains; hermetic context or independent rubrics; keeps the private rubric outside the public questionnaire and runtime contracts; rejects undeclared evaluation properties; prompt semantic quality is an authoring responsibility; history informs difficulty without equating exposure to mastery. |
-| **`live-quiz` Engine** | Ephemeral web server executing assessment, capturing evidence, and preserving objective references. | `questionnaire.json`, CLI flags | `attempt.json`, session status | Never receives `rubric.json`; zero runtime LLM; authoritative server clock; structural traceability of objective references; zero semantic registry queries. |
-| **`quiz-evaluator`** | Context-isolated post-hoc evaluation of attempt against frozen rubric. | `rubric.json`, `attempt.json` | `evaluation.json` | Fresh context; purely evaluates $f(\text{rubric}, \text{attempt})$ without chat history; associates evidence with canonical objective references. |
-| **`tutor`** | Facilitates learning, proposes assessment scope, logs contextual observations against stable objective IDs, leads debrief. | Learner dialogue, context, Registry/History | Learning interactions, Contextual observations | Does not force assessments; leads Socratic debrief before solution reveal; preserves repeated encounters; exposure is not mastery. |
-| **Project Repository** | Selective retention of project-specific technical findings or ADRs. | User / Tutor choice | Project docs / Git commits | No mandatory central vault; documentation follows project conventions. |
+| **`lmsd` (Unified LMS Daemon)** | Runs under dedicated OS service user (`0600` DB); owns stdlib `sqlite3` DB, UDS IPC, static token-gated loopback HTTP, and off-loop verified backups. | UDS IPC from `learningctl`; loopback HTTP from SPA | Public questionnaire DTOs; ACID DB transactions; verified SQLite backups | Route/DTO blind-pass isolation ([ADR-0004](./decisions/0004-questionnaire-rubric-separation.md)); UDS rubric state gate; loopback HTTP hardening & CSP ([ADR-0005](./decisions/0005-python-fastapi-vite-stack.md)); max 1 `ACTIVE` session; no idle-exit while `ACTIVE`. |
+| **`learningctl` (Agent-Facing CLI)** | Narrow domain CLI over UDS IPC (`--json` with single global CLI format version). | Agent/user commands, `.learning-workspace` | Structured JSON (`status`, session launch URL, `(R, attempt)` for terminal `attempt_id`, consolidation status) | Black-box CLI contract ([`learningctl.md`](./learningctl.md) and `--help`); excludes host provisioning, DB migration, and backup restore; `status --all` succeeds outside a workspace. |
+| **Offline `validate`** | Standalone authoring/CI validator running Pydantic `strict=True` + `extra="forbid"` checks without touching `lmsd` or DB. | `questionnaire.json`, `rubric.json` | Validation result (and optional stdlib audit fingerprint) | Single uniform validation mode; no daemon or DB required. |
+| **`learning-objectives`** | Formulates observable, assessable competencies; queries global catalog via `learningctl` to propose new objectives and M:N links. | Topic / Goals / Context, global catalog | Proposed objectives & evidence criteria | Canonical identity established by `lmsd` once committed via `learningctl`; separates intention from demonstration. |
+| **`quiz-designer`** | Compiles a learner-approved **Assessment Brief** (scope summary specifying target objectives, context, and difficulty) into coordinated `(Q, R)` contracts; uses offline `validate` and registers atomically via `learningctl`. | Assessment Brief, learner history | Registered `AVAILABLE` `(Q, R)` pair | Max 3-question chains; independent rubrics; explicit behavioral authoring; `objectives` (`min_length=1`). |
+| **`quiz-evaluator`** | Context-isolated post-hoc evaluation of a terminal attempt against its frozen rubric. | `(R, attempt)` retrieved via `learningctl` for a terminal `attempt_id` | `evaluation` bound to `attempt_id`, submitted via `learningctl` | Fresh context (zero chat history); zero SHA-256 hex verification; evaluates `DRAFT` evidence without penalty. |
+| **`tutor`** | Facilitates learning, runs read-only `learningctl status` once at init, obtains learner consent, leads bounded Socratic debrief, commits consolidation. | Learner dialogue, `learningctl status` & history | Consolidated learning interaction & observations | Zero crypto in `tutor`; explicit learner consent before registration or reassessment. |
 
 ---
 
-## 3. Data Contracts & Artifact Topology
+## 3. End-to-End Assessment Lifecycle
 
-The system communicates strictly across four versioned JSON contracts:
+The following sequence traces how a quiz moves across skills, `learningctl`, `lmsd`, and the browser SPA:
 
-1. **`questionnaire.json` (Public Presentation Contract):**  
-   Consumed by `live-quiz`. Contains question IDs, markdown prompts, Mermaid diagrams, KaTeX equations, interaction types, option labels, initial code stubs, and associated canonical objective references. The public contract is positively defined and enforces `extra="forbid"` recursively across root and all nested models (via shared strict base inheritance), rejecting undeclared evaluation properties such as answer-key fields, rubric criteria, and misconception signatures. This is structural validation and does not inspect prompt content for semantic answer leakage.
-2. **`rubric.json` (Private Evaluation Contract):**  
-   Retained by the calling agent workflow and supplied only to the evaluator. Contains learning objectives, observable criteria (Complete / Partial / Insufficient), categorical failure modes, misconception signatures, and explicit canonical objective references for each criterion (or a deterministic question-to-criterion mapping) to eliminate ambiguous natural-language inference.
-3. **`attempt.json` (Durable Execution Evidence):**  
-   Produced by `live-quiz` via atomic publication. Must conform structurally to the versioned attempt schema contract (`attempt.schema.json`). Contains attempt identity, assessment/version hashes, workspace attribution, terminal lifecycle status (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), active and wall-clock durations, pause event logs, and an array of responses preserving question-level canonical objective references verbatim. Every item in the responses array explicitly records its interaction state via the **Response State Triad**:
+1. **Initialization & Scoping (`tutor` + `learning-objectives`):** At session start, `tutor` runs read-only `learningctl status --json --all` once (no polling). When new curriculum targets are needed, `learning-objectives` queries the global catalog via `learningctl` and proposes competencies/objectives; once the learner approves, `tutor` (or `learning-objectives`) commits them via `learningctl` so `lmsd` assigns canonical `learning_objective_id`s.
+2. **Assessment Brief Approval (`tutor` + Learner):** `tutor` compiles a candidate Assessment Brief calibrated from prior history and obtains explicit learner approval before authoring begins.
+3. **Authoring & Atomic Registration (`quiz-designer` → `learningctl` → `lmsd`):** `tutor` hands the approved Assessment Brief to `quiz-designer` (in a subagent or sequential context, depending on the agent harness; see `I9-01`). `quiz-designer` authors `(Q, R)`, runs offline `validate`, and calls `learningctl register Q R`. `lmsd` validates both contracts, allocates `assessment_id`, and commits `AVAILABLE` in one atomic transaction.
+4. **Session Launch (`tutor` → `learningctl` → Browser SPA):** With explicit learner consent, `tutor` (or the learner directly) invokes `learningctl` to start an attempt. `lmsd` creates an `ACTIVE` attempt, mints a single-use **session capability token**, and returns the launch URL. `learningctl` outputs the URL for the learner to open in their browser (no background polling by `tutor`).
+5. **Blind Pass & Termination (Learner ↔ `lmsd` HTTP):** The SPA redeems the single-use launch URL, renders public questionnaire DTOs only, and saves answers/pauses to `lmsd`. When the learner explicitly submits, closes early, or exhausts `time_limit_ns`, `lmsd` atomically commits the terminal attempt state, invalidates the session token, and opens a `1:1` post-attempt `OPEN` interaction.
+6. **Learner Return & Evaluation Handoff (`tutor` → `quiz-evaluator`):** When the learner returns to chat, `tutor` runs `learningctl status` to observe the terminal `attempt_id` (`OPEN`, derived sub-phase `awaiting_evaluation`) and invokes `quiz-evaluator` in a **fresh, history-free context** passing only the `attempt_id`.
+7. **Context-Isolated Grading (`quiz-evaluator` → `learningctl` → `lmsd`):** `quiz-evaluator` fetches `(R, attempt)` for that terminal `attempt_id` via `learningctl` (enforced by `lmsd`'s UDS rubric state gate), grades responses against `R`, and submits the `1:1` `attempt_id`-bound `evaluation` via `learningctl`.
+8. **Three-Stage Socratic Debrief & Consolidation (`tutor` → `learningctl` → `lmsd`):** `tutor` reads the evaluation via `learningctl`, conducts the bounded Socratic debrief (persisting structured checkpoints if interrupted), and commits `CONSOLIDATED` atomically via `learningctl` alongside any contextual observations.
+
+---
+
+## 4. Immutable Assessment Pairs, Contract Versioning & Relational Integrity
+
+Per [ADR-0011](./decisions/0011-immutable-assessments-and-relational-integrity.md), assessments follow four core contracts and relational/versioning invariants:
+
+### 4.1 Four Versioned Contracts
+1. **`questionnaire.json` (Public Presentation Contract):** Contains integer `schema_version` (starting at `1`), explicit `objectives` (`min_length=1`), timing policy, question IDs, markdown prompts, Mermaid diagrams, KaTeX equations, interaction primitives, options, and code stubs. Enforces recursive `extra="forbid"` and `strict=True` across all nested Pydantic models ([ADR-0004](./decisions/0004-questionnaire-rubric-separation.md)).
+2. **`rubric.json` (Private Evaluation Contract):** Contains expected answers, observable criteria (Complete / Partial / Insufficient), failure modes, misconception signatures, and deterministic mappings to canonical `learning_objective_id`s. Stored inside `lmsd`'s SQLite DB and supplied only to `quiz-evaluator` via `learningctl` for a specific terminal `attempt_id` when no `ACTIVE`/`PAUSED` attempt exists for that `assessment_id`.
+3. **Attempt Record (Durable Execution Evidence):** Persisted inside `lmsd`'s unified DB ([ADR-0012](./decisions/0012-unified-sqlite-persistence-and-lifecycle.md)). Records `attempt_id`, `assessment_id`, `schema_version` provenance (`DEF-01`), `workspace_id`, terminal status (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), active/wall-clock durations, and responses preserving question-to-objective references verbatim. Every response records its state via the **Response State Triad**:
    - `SUBMITTED`: Explicitly confirmed by the learner (including explicit blank submissions).
-   - `DRAFT`: Latest acknowledged autosave payload and receipt timestamp preserved at session termination, even if unsubmitted. A draft represents an acknowledged learner-generated modification (initial empty fields remain `UNANSWERED`). (Per-question active duration is provisional pending measurement definitions).
-   - `UNANSWERED`: Zero acknowledged learner input recorded (payload is null).
-   *Valid Lifecycle & Response Combinations:*
-   While interaction status and demonstrated criterion attainment remain independent dimensions, lifecycle outcomes constrain valid response combinations:
-   - `COMPLETED`: Strictly requires every questionnaire item to have `response_status: SUBMITTED` (explicit blank submissions qualify).
-   - `CLOSED_EARLY`: At least one response must be `DRAFT` or `UNANSWERED`, following an explicit learner termination action.
-   - `TIMED_OUT`: At least one response must be `DRAFT` or `UNANSWERED`, following authoritative timer expiration.
-   *Generalized Server-Side Serialization & Absorbing Terminal States:* All response mutations (autosaves and submissions) and terminal transitions (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`) are serialized server-side within SQLite transactions. The final required response submission and transition to `COMPLETED` must be committed atomically. Once any terminal lifecycle transition commits, its status is strictly immutable and absorbing: all subsequent response mutations and competing terminal transition attempts are rejected.
-4. **`evaluation.json` (Diagnostic Assessment Report):**  
-   Produced by `quiz-evaluator`. Contains criterion-level attainment ratings correlated deterministically to canonical objective references, failure-mode classifications (`CONCEPTUAL`, `LOGICAL`, `SYNTACTIC`, `OMISSION`, `REGRESSION`), misconception hypotheses with confidence levels, and discussion probes for debriefing.
-   *Evaluator Contract Across the Response State Triad:*
-   - Explicit Blank `SUBMITTED`: Evaluated as an intentional empty response against rubric criteria.
-   - `DRAFT`: Evaluated as available evidence of learning (identifying valid intermediate reasoning and progress) without automatic penalty for draft status. Discloses draft provenance, avoids hallucinating what the learner would have written with more time, and distinguishes demonstrated criteria from unestablished criteria.
-   - `UNANSWERED`: Reports that no response evidence exists. Must not infer a misconception or conclude that the learner lacks underlying competency solely because no response was recorded.
+   - `DRAFT`: Latest acknowledged autosave payload preserved at termination (represents acknowledged learner input; untouched empty fields remain `UNANSWERED`).
+   - `UNANSWERED`: Zero acknowledged learner input recorded (payload is `null`).
+   - *Lifecycle Constraints:* `COMPLETED` requires explicit final submission with every item in `SUBMITTED` state. `CLOSED_EARLY` and `TIMED_OUT` decouple termination from per-item states and may commit with any combination of `SUBMITTED`, `DRAFT`, and `UNANSWERED` items (including all-`SUBMITTED` if time expires while reviewing). Once a terminal state commits under `BEGIN IMMEDIATE`, it is immutable.
+4. **`evaluation` Record (Diagnostic Assessment Report):** Submitted by `quiz-evaluator` via `learningctl`, explicitly bound to `attempt_id` with `1:1` uniqueness. Contains criterion-level attainment correlated deterministically to canonical objective references, failure-mode classifications (`CONCEPTUAL`, `LOGICAL`, `SYNTACTIC`, `OMISSION`, `REGRESSION`), misconception hypotheses, and debrief probes.
+   - *Response State Triad Rules:* Explicit blank `SUBMITTED` is graded as an intentional empty response; `DRAFT` is evaluated as available learning evidence without automatic penalty (disclosing draft provenance and never speculating on unwritten thoughts); `UNANSWERED` reports absence of evidence without inferring misconception.
+
+### 4.2 Flat Identity, Atomic Registration & Relational Integrity
+- **No `assessment_version` or Lineage:** Modifying either `Q` or `R` requires registering a fresh pair under a new flat `assessment_id`. `assessment_version` is omitted from day one and rejected fail-closed (`extra="forbid"`). Competencies and objectives live in a global catalog; longitudinal mastery is tracked exclusively via M:N `learning_objective_id` links.
+- **Single-Transaction Atomic Registration:** `learningctl register Q R` executes in one `BEGIN IMMEDIATE` transaction inside `lmsd`, validating `(Q, R)` strictly, allocating `assessment_id`, and committing `AVAILABLE` (the sole active state of a registered assessment) atomically, rolling back on any failure.
+- **Relational 4-Way Integrity:** `PRAGMA foreign_keys = ON`, immutable rows, and `1:1` `attempt_id` evaluation uniqueness enforce 4-way `(Q, R, attempt, evaluation)` correspondence natively in SQLite. Optional audit fingerprints on `Q` use stdlib `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False)` + `SHA-256`.
+- **Simple Fail-Closed Versioning:** `questionnaire.json` uses integer `schema_version: 1`, failing closed (`UNSUPPORTED_SCHEMA_VERSION`) on unknown versions. All assessment-significant configuration must be explicitly authored; in-place pair rewrites and `clone-upgrade` commands are prohibited.
 
 ---
 
-## 4. Assessment Administration & Interaction Model
+## 5. Assessment Administration, Security & Timing Model
 
-### 4.1 Composable Interaction Primitives
-`live-quiz` implements four canonical interaction primitives capable of expressing all assessment challenges without widget bloat:
-- `select`: Single-choice (radio) or multiple-choice (checkbox).
-- `text`: Single-line or multi-line markdown text area for open-ended explanations.
-- `code`: Static code editor (CodeMirror/Monaco) with read-only context/preamble and an editable buffer. **Zero runtime code execution or test-runner safety net.**
-- `mapping`: Ordered list sequencing or key-value association.
+### 5.1 Composable Interaction Primitives & Chaining
+- Four canonical primitives rendered by the offline Vite Plus (`vp`) SPA ([ADR-0005](./decisions/0005-python-fastapi-vite-stack.md)): `select` (radio/checkbox), `text` (single/multi-line markdown), `code` (static **CodeMirror** editor with **zero runtime code execution**, [ADR-0003](./decisions/0003-static-code-challenges.md)), and `mapping` (ordering/association).
+- Maximum **3 questions per chain**; shared stimulus allowed, with independent rubrics and sufficient canonical context to prevent compound penalization.
 
-The frontend is packaged as a static single-page application built via Vite Plus (`vp`) with all third-party libraries (CodeMirror, Mermaid.js, KaTeX) pre-bundled into `dist/`.
+### 5.2 Blind Pass, Route/DTO Isolation, UDS State Gate & Localhost HTTP Hardening
+- **Blind Pass ([ADR-0004](./decisions/0004-questionnaire-rubric-separation.md)):** Zero immediate correctness feedback or hints during administration.
+- **Route/DTO Isolation:** Quiz HTTP handlers inside `lmsd` serialize only the single active session's public questionnaire DTOs and accept response mutations, with zero access to `rubric.json`, grading logic, or unrelated workspaces/assessments.
+- **UDS Rubric State Gate:** Rubric retrieval via `learningctl` is scoped strictly to a specific terminal `attempt_id` and fails closed if any `ACTIVE` or `PAUSED` attempt exists for that `assessment_id`.
+- **Static Loopback Listener & Session Cardinality ([ADR-0005](./decisions/0005-python-fastapi-vite-stack.md), [ADR-0010](./decisions/0010-unified-local-lms-service.md)):** `lmsd` runs a static loopback listener (`127.0.0.1` / `::1`) rejecting unauthenticated requests when no session is active, and enforces **at most one `ACTIVE` session daemon-wide**.
+- **Origin & Session Capability Token Lifecycle:** HTTP routes validate `Host` and `Origin` headers and require an unguessable session capability token with single-use bootstrap redemption and `Referrer-Policy: no-referrer`. Session tokens are invalidated immediately on pause or termination and freshly minted on resume.
+- **Browser Hardening:** `lmsd` serves a strict CSP (`default-src 'self'`, no `unsafe-inline` scripts, `connect-src 'self'`), sanitizes rendered Markdown HTML, and configures Mermaid with `securityLevel: 'strict'`.
 
-### 4.2 Question Chaining & Progression
-- **Chain Length Limit:** Maximum of **3 questions** per chain.
-- **Context Sharing:** Questions may share an overarching technical scenario or stimulus.
-- **Independent Rubrics:** Each question evaluates its own distinct learning objective. Later questions provide sufficient canonical context to remain answerable even if earlier questions were missed, strictly preventing compound penalization (double jeopardy).
-
-### 4.3 Blind Pass Invariant & Answer-Leakage Boundary
-1. **Blind Pass Administration:**
-   The runtime provides **zero immediate correctness feedback, validation cues, or hints** during administration. The learner demonstrates unassisted performance against the frozen standard.
-2. **Physical Runtime Separation:**
-   `questionnaire.json` is the only assessment-definition artifact accepted by `live-quiz`. No supported CLI option, configuration parameter, API endpoint, or runtime code path allows `rubric.json` or its contents to enter the engine.
-3. **Recursive Structural Contract Separation & Pydantic Inheritance:**
-   Public and private contracts are maintained as disjoint Pydantic schemas. Because Pydantic v2 does not automatically propagate model configuration across nested model boundaries, every model at every nesting depth (root questionnaire, question objects, option structures, and input configurations) must inherit from a shared strict base model configured with `extra="forbid"` or declare it explicitly. Contract test suites must include negative validation tests asserting that unexpected evaluation properties are rejected at multiple nesting depths.
-4. **Context-Isolated Post-Hoc Evaluation:**
-   `quiz-evaluator` receives `rubric.json` and `attempt.json` only after successful terminal publication. The evaluator operates in a fresh context, receiving zero conversational history, tutor notes, or learner-profile context. The Tutor uses `evaluation.json` during the subsequent debrief.
-5. **Ergonomic Presentation & Explicit Non-Goals:**
-   `live-quiz` retains its standard one-question-at-a-time presentation for cognitive ergonomics, but does not impose navigation locking or anti-backtracking restrictions solely for security. The architecture explicitly rejects automated LLM semantic leakage detection and cross-question graph analysis; prompt semantic quality remains an authoring responsibility.
-6. **Engineering Guarantee & Formative Threat Model:**
-   `live-quiz` guarantees physical exclusion of the private rubric artifact from the engine and structural rejection of undeclared evaluation properties in the public questionnaire. It does not guarantee that questionnaire content authored by an LLM or human is semantically free of answers, clues, or cross-question leakage. Host-level inspection of local files or process memory remains outside the formative assessment threat model.
+### 5.3 Lazy Server-Authoritative Monotonic Timing & Crash Recovery
+- Active time accumulates via `CLOCK_MONOTONIC` (`accumulated_active_ns` against immutable `time_limit_ns`, halting during OS suspend) with bounded periodic checkpoints while `ACTIVE` ([ADR-0005](./decisions/0005-python-fastapi-vite-stack.md)).
+- No background `asyncio` watchdog is needed: every session read, autosave, submit, or `learningctl status` call evaluates the deadline lazily inside `BEGIN IMMEDIATE` after acquiring the write lock.
+- On `lmsd` startup after crash or reboot, any attempt found `ACTIVE` from a prior process/boot atomically transitions to `PAUSED` at its last committed `accumulated_active_ns`.
+- The browser SPA pauses visual ticks when hidden and resyncs via Page Visibility on return.
 
 ---
 
-## 5. Persistence, State Machine & Process Lifecycle
+## 6. Unified SQLite Persistence, Lifecycle & Verified Backups
 
-### 5.1 Three Distinct Lifecycles
-The system explicitly separates:
-- **Server Process:** Ephemeral HTTP server run on demand.
-- **Assessment Instance:** Persistent concept identified by stable IDs and immutable version hashes.
-- **Assessment Attempt:** A single execution pass against an immutable assessment version.
+Per [ADR-0012](./decisions/0012-unified-sqlite-persistence-and-lifecycle.md), `lmsd` owns **one OS-wide stdlib `sqlite3` database** (WAL mode, `PRAGMA foreign_keys = ON`, `0600` dedicated OS service-user permissions) with strict logical table separation:
 
-### 5.2 Ephemeral SQLite Session Journal
-During active assessment, `live-quiz` maintains state in a temporary SQLite database (`~/.local/state/live-quiz/sessions/<attempt-id>.sqlite3`):
-- Server commits acknowledged draft updates, answer submissions, and timing events atomically to SQLite.
-- **Active-Time Representation:** Accumulated active time is tracked and persisted as an integer nanosecond scalar (`accumulated_active_ns`) in the session state table, converted to seconds only for UI display and `attempt.json` export.
-- **In-Memory Anchor Advancement Invariant:**
-  $$\Delta t = t_{\text{monotonic now}} - t_{\text{last committed}}$$
-  $$\text{accumulated\_active\_ns}' = \text{accumulated\_active\_ns} + \Delta t$$
-  The in-memory anchor `last_committed_checkpoint_ns` advances strictly **after** the SQLite transaction commits successfully. If commit fails, the anchor does not advance.
-- **Checkpoint Triggers & Durability Guarantee:** Checkpoints target approximately 1 second while `RUNNING`, with synchronous immediate checkpoints on pause, autosave, submission, timeout, and early close (all sharing the serialized write boundary `BEGIN IMMEDIATE`). Recovery resumes from the last successfully committed active-time checkpoint; uncommitted elapsed time is not guaranteed to be preserved under sudden process crashes or machine load.
-- **Durable Pause Checkpoint & In-Browser Resume:** Clicking **Pause** commits state, freezes active time, records `status = PAUSED` in SQLite, and displays an in-browser Resume control.
-- **Configurable Pause Grace Period (Default: 2 Hours):** The server remains alive and accessible in the browser during a 2-hour window (`--pause-grace-period 2h`). If resumed within this window, the assessment continues instantly in the browser.
-- **Grace-Period Expiration & Boot Identity:** Pause grace is measured using Linux `CLOCK_BOOTTIME` (which advances across system sleep). Stored metadata includes `{ boot_id, pause_started_boottime_ns, pause_deadline_boottime_ns }`. If the 2-hour grace period expires without resumption on the same boot, the server process terminates cleanly to prevent zombie processes, retaining the journal with status `PAUSED` and emitting `outcome: SUSPENDED` on stdout. Across a machine reboot, the original in-browser server is dead, the persisted boottime deadline is never compared across different boot IDs, and the journal remains intact for manual CLI recovery.
-- Unexpected kills (`SIGKILL`, power failure) leave the journal intact for recovery.
+1. **Global Catalog & Immutable Definitions:** Global competencies/objectives, workspaces (resolved via `.learning-workspace`), and immutable registered `(Q, R)` pairs (`AVAILABLE`).
+2. **Active & Paused Attempts:** In-progress answers, monotonic timing checkpoints, and direct foreign-key reference to `assessment_id`.
+3. **Pre-Consolidation Payloads:** Terminal attempts, `1:1` `attempt_id`-bound evaluations, and structured debrief checkpoints (never chat transcripts). Retained across `ABANDONED` without auto-revival.
+4. **Canonical Consolidated Ledger & Contextual Observations:** Finalized `CONSOLIDATED` mastery records derived from assessments, plus append-only contextual observations (`INTRODUCED`, `EXPLORED`, `PRACTICED`) that `tutor` may record via `learningctl` independently of quiz attempts during regular learning dialogues. Mastery queries read exclusively from these `CONSOLIDATED` records.
 
-### 5.3 Dual-Clock Timing Architecture & Temporal Edge Cases
-1. **Definition of Active Assessment Time:**
-   Active assessment time is accumulated while the assessment is `RUNNING`, the engine is operational, and the host system is awake. It does not accumulate while `PAUSED`, the host is suspended, or the engine is terminated:
+### 6.1 Lifecycle & State Model
+- **Assessment State:** Registered assessments are immutable; `AVAILABLE` is their sole active state once atomically committed (encoded by row existence in `assessments` with no single-value `status` column in v1; `learningctl` projects `AVAILABLE` at the DTO boundary).
+- **Attempt State (`attempt_id`):**
+  - `ACTIVE → PAUSED`: Explicit learner pause, `lmsd` crash/reboot startup reconciliation, or optional idle/disconnect timeout (`DEF-03`); immediately invalidates the session token.
+  - `PAUSED → ACTIVE`: Explicit learner resume via `learningctl`, minting a fresh single-use session capability token.
+  - `ACTIVE / PAUSED → CLOSED_EARLY`: Explicit learner early termination (in the SPA or via `learningctl`).
+  - `ACTIVE → TIMED_OUT`: Lazy deadline enforcement inside `BEGIN IMMEDIATE` when elapsed monotonic active time reaches `time_limit_ns`.
+  - `ACTIVE → COMPLETED`: Explicit final submission with every item in `SUBMITTED` state.
+- **Interaction State (`1:1` post-attempt workflow wrapper attached to one terminal `attempt_id`; reassessment creates a new `attempt_id` and interaction):**
+  - **Three Persisted Dispositions:** `OPEN` (with nullable `deferred_at` timestamp for learner-deferred debriefs), `CONSOLIDATED`, and `ABANDONED` (reversible on explicit learner request; hidden from default `status` and `--all`, discoverable via an opt-in listing mode in `DEF-04`).
+  - **Derived Read-Only Sub-Phases:** For `OPEN` interactions, `learningctl status` derives `awaiting_evaluation` (terminal attempt present, `evaluation` row absent) vs. `awaiting_debrief` (both present) purely from DB state with zero mutation.
+  - **Pre-Evaluation Abandonment:** Learners may explicitly transition an unevaluated terminal attempt in `OPEN` (`awaiting_evaluation`) directly to `ABANDONED`.
+  - **Atomic Consolidation Idempotency:** Commits `CONSOLIDATED` in one `BEGIN IMMEDIATE` transaction after verifying relational `(Q, R, attempt_id, evaluation)` links, enforcing idempotency via `UNIQUE(attempt_id)` (returning `ALREADY_CONSOLIDATED` on duplicate calls).
 
-   | Situation | Assessment State | Active Budget | Pause Grace Window |
-   | :--- | :--- | :--- | :--- |
-   | Learner answering questions | `RUNNING` | Decreases | Not applicable (not paused) |
-   | Browser tab hidden / backgrounded | `RUNNING` | Decreases | Not applicable (not paused) |
-   | Host system suspended (laptop lid closed) | `RUNNING` | **Frozen** | Not applicable (not paused) |
-   | Learner explicitly pauses | `PAUSED` | **Frozen** | Elapses toward deadline |
-   | Host system suspended while paused | `PAUSED` | **Frozen** | Elapses toward deadline |
-   | Engine crashes or terminates | Last persisted checkpoint | **Frozen** | In-browser server exited (persisted boottime deadline continues elapsing on same boot only if last persisted state was PAUSED) |
-
-2. **Dual-Clock System & Linux Platform Baseline:**
-   - **Active Assessment Budget (`CLOCK_MONOTONIC`):** Sampled via `time.monotonic_ns()`. Unaffected by discontinuous wall-clock shifts (manual time adjustments, NTP steps), though subject to gradual frequency adjustments (NTP slewing). Crucially, it halts during kernel suspend (ACPI S3/sleep), automatically freezing the assessment budget when a laptop lid closes without requiring OS D-Bus or `systemd-logind` hooks.
-   - **Operational Pause Grace Timer (`CLOCK_BOOTTIME`):** Sampled via `time.clock_gettime_ns(time.CLOCK_BOOTTIME)`. Advances during kernel suspend, ensuring that laptop sleep elapses the in-browser keepalive window.
-   - **BOOTTIME-Aware Pause-Grace Watchdog:** Because Python's `asyncio` event loop schedules delayed timers via `loop.time()` (which uses `CLOCK_MONOTONIC` and halts during suspend), an ordinary `asyncio.sleep()` cannot reliably fire a boottime deadline. The pause-grace watchdog re-evaluates the persisted `CLOCK_BOOTTIME` deadline at the first post-wake watchdog execution (triggered when a suspend gap is detected or via a bounded periodic check), executing clean shutdown with `outcome: SUSPENDED` if the deadline has passed while asleep.
-3. **Autonomous Watchdog, Immutable Time Limits & Serialized Admission:**
-   - **Immutable Attempt Time Limit (`time_limit_ns`):** The assessment duration budget is immutable for each attempt. It is persisted in SQLite session state at attempt initialization and traceable to the immutable questionnaire version. Recovery must never load altered CLI defaults or application configurations that silently mutate an existing attempt's time budget.
-   - An `asyncio` background watchdog in FastAPI monitors the remaining active budget. When the deadline is reached, it initiates the terminal transition to `TIMED_OUT` without waiting for client interaction.
-   - **Serialized Mutation Admission Rule:** Every mutation endpoint (`POST /api/response/autosave`, `POST /api/response/submit`) independently validates the deadline while holding the SQLite write-serialization boundary (`BEGIN IMMEDIATE`). Monotonic time is sampled *after* acquiring the write lock:
-     - $T_{\text{elapsed}} < T_{\text{limit}} \implies$ mutation accepted and checkpointed.
-     - $T_{\text{elapsed}} \ge T_{\text{limit}} \implies$ mutation rejected; endpoint commits `TIMED_OUT` and `publication_intent`.
-   - A delay in the background watchdog cannot allow late submissions to be accepted.
-   - **Overdue Recovery Guard:** If `live-quiz recover` inspects a journal where `accumulated_active_ns >= time_limit_ns`, the engine immediately terminalizes the attempt as `TIMED_OUT` and initiates atomic export before any interactive resume is permitted.
-4. **System Suspend Gap Detection:**
-   - The engine periodically compares clock deltas:
-     $$T_{\text{suspended}} \approx \Delta T_{\text{BOOTTIME}} - \Delta T_{\text{MONOTONIC}}$$
-   - When a positive discrepancy exceeds a threshold (indicating the machine slept), the engine appends a `SUSPEND_GAP_DETECTED` event to the `session_intervals` audit table upon wake.
-   - `session_intervals` table uses `event_sequence INTEGER PRIMARY KEY AUTOINCREMENT` to guarantee strictly monotonic event ordering independently of wall-clock accuracy.
-5. **Browser Presentation & Re-synchronization:**
-   - The browser UI is a presentation layer only. Countdown is calculated locally based on the latest server payload (`remaining_seconds`, `is_active`).
-   - When a tab is hidden, local visual updates halt to avoid burning CPU on throttled timers.
-   - The client listens to the Page Visibility API (`document.visibilityState === 'visible'`) and window reconnect events, issuing `GET /api/session` upon re-entry to resynchronize the countdown without continuous background polling.
-6. **Threat Model & Trust Boundary:**
-   The timing architecture is **server-authoritative relative to the browser**, guarding against client clock tampering, background timer throttling, network latency games, and wall-clock skew. Host-level root or user tampering (e.g. modifying SQLite directly or patching the Python binary) is explicitly outside the threat model of a local, formative personal assessment tool.
-
-### 5.4 Ten-Step Atomic Publication Pipeline & Durability Contract
-Upon reaching a terminal state (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`), publication executes through a strict 10-step durability pipeline protected by dual advisory locks (per-attempt and destination-level):
-1. **Dual Advisory Concurrency Locks:** Acquire exclusive locks via `fcntl`/`flock` on:
-   - Per-attempt lock file (`~/.local/state/live-quiz/locks/attempt-<attempt-id>.lock`), coordinating publication and recovery.
-   - Destination-level lock file (`~/.local/state/live-quiz/locks/dest-<sha256_of_destination_path>.lock`), coordinating publications across different attempts targeting the same path.
-   Locks are retained throughout publication and cleanup, and are never unlinked while held.
-2. **Transaction-Bounded Payload Preparation & Canonical Serialization:**
-   - Execute `BEGIN IMMEDIATE` on the writable SQLite connection to establish the write-serialization boundary before snapshot extraction.
-   - **Path A (Final Submission → `COMPLETED`):** The final question submission mutation (`status = SUBMITTED`), the transition to `COMPLETED`, the complete response snapshot, and `publication_intent` are constructed and committed within this single transaction. The final response is never acknowledged as submitted without atomically committing assessment completion.
-   - **Path B (Timeout / Early Close):** The transaction lock is established before extracting the snapshot (capturing current drafts and unanswered questions) and committing `TIMED_OUT` or `CLOSED_EARLY` alongside `publication_intent`.
-   - Validate payload structurally against target `attempt.schema.json`. Serialize the canonical payload using RFC 8785 Canonical JSON (deterministic key ordering, UTF-8, normalized numbers) and calculate `expected_sha256`.
-3. **Atomic Terminal Commitment & Publication Intent:** Within the open transaction, atomically commit:
-   - Terminal lifecycle state (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`).
-   - Final response snapshot (incorporating the final submission in Path A).
-   - Immutable `publication_intent`: `target_schema_version`, `export_projection_version: "1"`, `destination_path`, `canonicalization_version: "1"`, `expected_sha256`.
-   - Execute `COMMIT;`. Filesystem publication then proceeds using the already-determined canonical bytes.
-4. **Destination Conflict Pre-Check:** Under the destination lock, inspect `destination_path`. If an artifact exists with a different `attempt_id`, abort immediately with `CONFLICT_DIFFERENT_ATTEMPT` (exit 2) without writing or renaming. Overwriting another attempt's artifact is strictly prohibited.
-5. **Attempt-Specific Temporary File Write & Fsync:** Write canonical bytes to `.attempt.<attempt-id>.tmp` in the destination directory, flush, and `fsync` the file descriptor.
-6. **Atomic Rename / Link:** Atomically rename `.attempt.<attempt-id>.tmp` to `attempt.json` (on Linux, using `renameat2(..., RENAME_NOREPLACE)` or atomic link/rename guarantees no race overwrites another attempt's artifact).
-7. **Destination Directory Fsync:** Open parent directory descriptor and `fsync` directory metadata, guaranteeing rename persistence across power failures.
-8. **Verified WAL Checkpoint:** Through the open writable connection, execute passive/truncate WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE);`) and verify completion (`busy == 0, log == 0`).
-9. **Clean Close & Ordered Journal Cleanup:** Close all database handles cleanly. SQLite removes/truncates `-shm` and `-wal`. Then verify companion removal (unlinking `-wal` and `-shm` explicitly if still present), and unlink the primary `.sqlite3` database file **last**.
-10. **Structured Process Outcome:** Emit single-line JSON outcome packet on stdout and exit 0 (`SUCCESS_FINALIZED`).
-
-*Operational Decoupling:*
-- If publication fails during steps 1–7 (e.g. disk full, permission denied, destination conflict, directory sync failure), the process exits with `EXPORT_IO_ERROR` (code 1) or conflict codes (2, 3) and the complete journal file set remains intact.
-- If publication succeeds through step 7 but checkpoint or journal cleanup (steps 8–9) fails, the process exits with `CLEANUP_PENDING` (code 6), signaling that `attempt.json` is durable and verified, but journal removal requires retry.
-
-### 5.5 Two Distinct Recovery Paths & Idempotency Verification
-Invoking `live-quiz recover --from-path <journal.sqlite3>` acquires the shared advisory locks (per-attempt and destination lock) and routes deterministically:
-1. **Nonterminal Recovery (`RUNNING` or `PAUSED`):**
-   - Applies in-place transactional migrations if the internal journal schema version differs from the current engine.
-   - Restores the authoritative countdown clock, re-mounts acknowledged drafts, resumes the local HTTP server, and displays an in-browser resume control under the exact same `attempt_id`.
-2. **Terminal Export Recovery (`COMPLETED`, `CLOSED_EARLY`, `TIMED_OUT`):**
-   - **Phase 1: Read-Only Historical Extraction & Reconstruction:**
-     - Opens SQLite with a read-only connection (`mode=ro`), reading existing `-wal` and `-shm` frames without mutating user tables or schema on disk.
-     - Reads persisted `publication_intent`. Legacy journals lacking `publication_intent` are explicitly rejected as unsupported (`UNSUPPORTED_SCHEMA_VERSION`, exit 5) because their target schema and reference hash cannot be verified deterministically.
-     - Reconstructs canonical bytes using the versioned export projection (`export_projection_version`). Before publishing, recovery calculates the SHA-256 digest of the reconstructed bytes and verifies that it strictly matches `expected_sha256`. If a mismatch occurs, recovery halts closed (`CONFLICT_INTEGRITY_MISMATCH`, exit 3) and preserves the journal.
-   - **Idempotency Verification against Persisted Hash:**
-     - *Artifact does not exist:* Publishes reconstructed canonical bytes via steps 4–7.
-     - *Artifact exists with matching `attempt_id` and matching `expected_sha256`:* Previous publication succeeded; advances directly to Phase 2 cleanup.
-     - *Artifact exists with different `attempt_id`:* Halts immediately, preserves journal, emits `CONFLICT_DIFFERENT_ATTEMPT`, and exits code 2.
-     - *Artifact exists with matching `attempt_id` but differing SHA-256:* Halts immediately, preserves journal, emits `CONFLICT_INTEGRITY_MISMATCH`, and exits code 3.
-   - **Phase 2: Post-Verification Writable Cleanup Connection:**
-     - Opened only after Phase 1's read-only connection and read transaction are closed cleanly, ensuring no lingering reader locks prevent checkpointing.
-     - Opened only after `attempt.json` has been durably published, verified against `expected_sha256`, and destination directory `fsync` has completed.
-     - Connects in writable mode solely to execute `PRAGMA wal_checkpoint(TRUNCATE);` with verified completion (`busy == 0, log == 0`). Schema migrations or table mutations are strictly prohibited on this connection.
-     - Closes connection cleanly, unlinks companion files (`-wal`, `-shm`), unlinks `.sqlite3` **last**, emits `SUCCESS_FINALIZED`, and exits 0. If checkpointing fails, journal is kept intact and process exits with `CLEANUP_PENDING` (code 6).
-   - **Partial Cleanup Invariant:** Because cleanup unlinks companion files first and `.sqlite3` last, orphaned `-wal` or `-shm` files without `.sqlite3` represent an unexpected anomaly. Recovery halts safely and reports an integrity error rather than silently deleting orphaned files.
+### 6.2 Workspace Resolution, Host Provisioning, Error Taxonomy & Verified Backups
+- **Workspace Resolution & Host Provisioning:** Workspaces are resolved strictly via the nearest-ancestor `.learning-workspace` marker file (`workspace_id`); `.git` directories are never used as an implicit workspace fallback. One-time **host provisioning** (creating the dedicated OS service user, initializing the `0600` SQLite DB, and installing systemd/UDS access; exact unit specs in `DEF-05`) is separate from `learningctl init`. Same-dir `learningctl init` is idempotent for validly registered markers; unknown markers fail closed (`UNREGISTERED_WORKSPACE_MARKER`).
+- **Fail-Closed DB Taxonomy:** DB/daemon failures classify deterministically into `NOT_PROVISIONED`, `MISSING_OR_LOCKED` (including unsearchable `000` dirs and read-only WAL dirs lacking sidecars), `CORRUPT` (including a `user_version = 1` DB missing any required table from `SCHEMA_V1_TABLES`, with no silent auto-repair in `provision_db()`), `MIGRATION_REQUIRED`, and `UNSUPPORTED_SCHEMA`. Schema migrations are explicit admin commands gated on a pre-migration verified backup. Missing DB/backup directories are created privately at `0700` and DB/sidecar files enforced at `0600`.
+- **Verified Online Backups:** Triggered before migrations and via an external systemd `.timer`, executed off the `asyncio` event loop via `conn.backup()` to a temp file **on the same filesystem** → `PRAGMA quick_check` → switch staged copy to `PRAGMA journal_mode = DELETE` (self-contained single-file artifact) → `fsync` file → atomic `os.replace()` → unlink stale `-wal`/`-shm` destination sidecars → `fsync` parent directory (never overwriting the last verified backup on failure). Off-host backup sync, if added later, encrypts backup files externally (`age`/`restic`).
 
 ---
 
-## 6. Pedagogical Scoping & Debrief Protocol
+## 7. Pedagogical Scoping & Three-Stage Socratic Debrief
 
-### 6.1 Canonical Objectives, Learning History & Assessment Scoping
-- **Integration Boundary:** Learning workflows resolve competencies and objectives against a persistent external catalog, while learner interactions accumulate as contextual observations in a longitudinal learning history. `live-quiz` has no semantic awareness of the registry, performs no registry queries or identity resolution, and manages no longitudinal history; it merely provides structural traceability of objective references across questionnaire execution and attempt export.
-- **Competencies vs. Contextualized Objectives:** The external catalog maintains a many-to-many relationship between broad, reusable competencies (e.g. *Reason about HTTP caching semantics*) and observable, contextualized learning objectives (e.g. *Explain how HTTP caching headers influence browser behavior*).
-- **Objective Ledger as In-Context View:** Within active sessions, the Tutor maintains an in-context ledger referencing stable objective identities. Deferral (`ACTIVE` vs. `DEFERRED`) is an independent pedagogical disposition that does not erase or overwrite previous learning observations.
-- **Exposure Informs Design, Not Mastery:** Prior observations (e.g. `INTRODUCED`, `EXPLORED`, `PRACTICED` as provisional examples) inform the Quiz Designer regarding familiarity and context novelty to avoid redundant introductory questioning. However, exposure is never equated to mastery: difficulty calibration must preserve distinctions between familiarity, task complexity, context novelty, assistance level, and demonstrated independent performance.
-- **Scoping Gate via Assessment Brief:** Assessment readiness is never an intrinsic or permanent flag on an objective. It is determined dynamically when the Tutor compiles a candidate **Assessment Brief** (identifying selected canonical objectives, performance criteria, context, and intended difficulty), which the learner explicitly reviews and approves before authoring begins.
-- **Deterministic Evaluator Mapping:** The assessment contract guarantees deterministic correlation between rubric criteria, question responses, and canonical objective identities without requiring `quiz-evaluator` to receive `questionnaire.json` or guess objective associations from similar wording.
-- **Unresolved System Questions:** The exact structural schema mapping of objective references across `questionnaire.json`, `rubric.json`, and `attempt.json` remains to be finalized. Furthermore, detailed registry architecture—including the authoritative storage location and synchronization strategy for learner observations (e.g. interim session-local logfiles vs. centralized store), relationship semantics (e.g. refining `enables` beyond a prerequisite DAG), dynamic roles of terminal vs. enabling objectives, and concrete observation schemas—belongs to the broader learning-system architecture and remains explicitly open.
+- **Scoping Gate:** Assessment readiness is evaluated contextually when `tutor` compiles a candidate Assessment Brief approved by the learner; prior exposure informs difficulty calibration but is never equated to mastery ([ADR-0009](./decisions/0009-modular-portable-reference-skills.md)).
+- **Three-Stage Socratic Debrief:** (1) Results Overview (high-level attainment without revealing answers) → (2) Guided Socratic Reflection (diagnostic probes exploring misconceptions) → (3) Consolidation (canonical explanations, future practice priorities, atomic `CONSOLIDATED` commit).
+- **Bounded Debrief Guideline:** 1 consolidated report + ~1–3 follow-up turns is a pedagogical facilitation guideline, not a hard technical limit. Interrupted debriefs save structured checkpoints rather than chat transcripts.
+- **Selective Documentation:** No mandatory external note vault; durable engineering notes belong selectively in the active project repository.
 
-### 6.2 Three-Stage Socratic Debrief
-1. **Results Overview:** High-level summary of overall attainment, demonstrated competencies, and friction points without revealing answers.
-2. **Guided Socratic Reflection:** Targeted diagnostic questions exploring identified misconceptions, allowing the learner to formulate reasoning first.
-3. **Consolidation:** Canonical explanations revealed, misunderstandings clarified, and future practice priorities established.
-4. **Selective Documentation:** Debrief is a cognitive consolidation dialogue. Durable technical notes or ADRs are committed selectively to the active project repository; no mandatory universal vault summaries are generated.
+---
+
+## 8. Explicitly Deferred Implementation Boundaries
+
+The following implementation details remain intentionally deferred *(note: `DEF-02` is intentionally reserved/retired to preserve stable IDs across planning records)*:
+- **`DEF-01` *(Contract & Schemas Implemented)*:** Pydantic v2 models (`src/live_quiz/schemas/contracts.py`, `export.py`) and exported JSON Schemas (`schemas/*.schema.json`) with recursive `extra="forbid"` / `strict=True` negative nesting tests are implemented on `main`.
+- **`DEF-03`:** Exact session capability token transport, entropy, HTTP error status codes, optional session idle/disconnect pause-timeout mechanics, and offline `validate` CLI flags/output schema.
+- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending `#2`–`#4`)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, global CLI JSON format version, JSON schemas (`schemas/cli/*.schema.json`), and [`docs/learningctl.md`](./learningctl.md) are implemented on `main`.
+- **`DEF-05`:** Exact `lmsd` systemd `.socket`/`.service`/`.timer` units, UDS path/group/modes, private IPC wire framing, XDG paths, admin migrate/restore tooling, backup retention count, and optional external off-host backup encryption/sync (`age`/`restic`).
+- **`I9-01` (Issue #9 — Separate Milestone):** Companion skill portability details, single-agent execution fallbacks, skill-facing CLI usage conventions, and optional Tutor UX guidance.
