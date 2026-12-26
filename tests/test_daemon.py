@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from live_quiz.daemon import DaemonConfig, LmsdDaemon, build_parser, main
 from live_quiz.ipc import send_request
+from live_quiz.services.session import SessionService
 from live_quiz.store.migrations import apply_migrations
 
 
@@ -361,7 +363,35 @@ def test_daemon_forwards_config_to_session_launch_url(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_daemon_background_checkpoint_advances_active_time_and_stops_cleanly(
+async def _wait_for_active_time_advance(
+    db_path: Path,
+    attempt_id: str,
+    *,
+    timeout_s: float = 2.0,
+    poll_interval_s: float = 0.02,
+    min_ns: int = 1,
+) -> int:
+    """Poll accumulated_active_ns off the event loop until it reaches at least min_ns."""
+
+    async def _poll() -> int:
+        while True:
+            accumulated = await asyncio.to_thread(
+                _read_accumulated_active_ns, db_path, attempt_id
+            )
+            if accumulated >= min_ns:
+                return accumulated
+            await asyncio.sleep(poll_interval_s)
+
+    try:
+        return await asyncio.wait_for(_poll(), timeout=timeout_s)
+    except TimeoutError as exc:
+        raise AssertionError(
+            f"Timed out after {timeout_s:.2f}s waiting for accumulated_active_ns >= {min_ns} "
+            f"for attempt {attempt_id}"
+        ) from exc
+
+
+def test_daemon_background_checkpoint_advances_active_time(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "lms.sqlite3"
@@ -378,6 +408,90 @@ def test_daemon_background_checkpoint_advances_active_time_and_stops_cleanly(
     daemon = LmsdDaemon(config)
 
     async def scenario() -> None:
+        await daemon.start()
+        try:
+            ws_id, asmt_id = await asyncio.to_thread(_setup_workspace_and_assessment, socket_path)
+            started = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "session.start",
+                {"workspace_id": ws_id, "assessment_id": asmt_id},
+            )
+            attempt_id = started["attempt_id"]
+
+            accumulated = await _wait_for_active_time_advance(db_path, attempt_id)
+            assert accumulated > 0
+        finally:
+            await daemon.stop()
+
+    asyncio.run(scenario())
+
+
+def test_daemon_stop_cancels_checkpoint_task_cleanly(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+        checkpoint_interval_ms=50,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        tasks_before = set(asyncio.all_tasks())
+        await daemon.start()
+        await asyncio.sleep(0)
+        await daemon.stop()
+
+        leaked_tasks = set(asyncio.all_tasks()) - tasks_before
+        assert not leaked_tasks, f"Pending tasks leaked after stop(): {leaked_tasks}"
+
+    asyncio.run(scenario())
+
+
+def test_daemon_checkpoint_loop_retries_after_transient_operational_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    real_checkpoint = SessionService.checkpoint_active
+    call_count = 0
+    raised_event: asyncio.Event | None = None
+    succeeded_after_error_event: asyncio.Event | None = None
+
+    def _flaky_checkpoint(self: SessionService) -> bool:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            if raised_event is not None:
+                raised_event.set()
+            raise sqlite3.OperationalError("database is locked")
+        result = real_checkpoint(self)
+        if result and succeeded_after_error_event is not None:
+            succeeded_after_error_event.set()
+        return result
+
+    monkeypatch.setattr(SessionService, "checkpoint_active", _flaky_checkpoint)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+        checkpoint_interval_ms=30,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        nonlocal raised_event, succeeded_after_error_event
+        raised_event = asyncio.Event()
+        succeeded_after_error_event = asyncio.Event()
         tasks_before = set(asyncio.all_tasks())
         await daemon.start()
         try:
@@ -390,19 +504,93 @@ def test_daemon_background_checkpoint_advances_active_time_and_stops_cleanly(
             )
             attempt_id = started["attempt_id"]
 
-            accumulated = 0
-            for _ in range(25):
-                await asyncio.sleep(0.02)
-                accumulated = _read_accumulated_active_ns(db_path, attempt_id)
-                if accumulated > 0:
-                    break
+            try:
+                await asyncio.wait_for(raised_event.wait(), timeout=2.0)
+            except TimeoutError as exc:
+                raise AssertionError(
+                    "Timed out waiting for transient OperationalError tick"
+                ) from exc
 
-            assert accumulated > 0, "Expected background checkpoint loop to persist elapsed time"
+            try:
+                await asyncio.wait_for(succeeded_after_error_event.wait(), timeout=2.0)
+            except TimeoutError as exc:
+                raise AssertionError(
+                    "Checkpoint loop did not stay alive and succeed after transient "
+                    "OperationalError"
+                ) from exc
+
+            accumulated = await _wait_for_active_time_advance(db_path, attempt_id)
+            assert call_count >= 2
+            assert accumulated > 0
         finally:
             await daemon.stop()
 
         leaked_tasks = set(asyncio.all_tasks()) - tasks_before
         assert not leaked_tasks, f"Pending tasks leaked after stop(): {leaked_tasks}"
+
+    asyncio.run(scenario())
+
+
+def test_daemon_stop_cleans_up_socket_and_conn_when_checkpoint_task_crashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    real_checkpoint = SessionService.checkpoint_active
+    crashed_once = False
+
+    def _crashing_checkpoint(self: SessionService) -> bool:
+        nonlocal crashed_once
+        if not crashed_once:
+            crashed_once = True
+            raise RuntimeError("boom")
+        return real_checkpoint(self)
+
+    monkeypatch.setattr(SessionService, "checkpoint_active", _crashing_checkpoint)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+        checkpoint_interval_ms=20,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        tasks_before = set(asyncio.all_tasks())
+        await daemon.start()
+        assert socket_path.exists()
+
+        new_tasks = set(asyncio.all_tasks()) - tasks_before
+        assert new_tasks, "Expected daemon.start() to spawn a background checkpoint task"
+        conn = daemon._conn  # pyright: ignore[reportPrivateUsage]
+        assert conn is not None
+
+        async def _wait_for_task_death() -> None:
+            while not (crashed_once and any(task.done() for task in new_tasks)):
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(_wait_for_task_death(), timeout=2.0)
+        except TimeoutError as exc:
+            raise AssertionError("Timed out waiting for checkpoint task to crash") from exc
+
+        assert crashed_once is True
+        try:
+            with contextlib.suppress(RuntimeError):
+                await daemon.stop()
+
+            assert not socket_path.exists(), (
+                "AF_UNIX socket must be removed even when the checkpoint task crashed"
+            )
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        finally:
+            with contextlib.suppress(sqlite3.ProgrammingError):
+                conn.close()
 
     asyncio.run(scenario())
 

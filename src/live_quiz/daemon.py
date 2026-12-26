@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import signal
 import sqlite3
 import sys
@@ -21,6 +22,7 @@ from live_quiz.store.health import DbHealthError, open_verified_connection
 from live_quiz.store.reconcile import reconcile_startup_attempts
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +103,13 @@ async def _checkpoint_loop(
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
         except TimeoutError:
-            session_service.checkpoint_active()
+            try:
+                session_service.checkpoint_active()
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Transient SQLite error during checkpoint; will retry: %s",
+                    exc,
+                )
         except asyncio.CancelledError:
             break
 
@@ -147,17 +155,21 @@ class LmsdDaemon:
                 )
             )
         except BaseException:
-            if checkpoint_stop is not None:
-                checkpoint_stop.set()
-            if checkpoint_task is not None:
-                if not checkpoint_task.done():
-                    checkpoint_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await checkpoint_task
-            if started_server is not None:
-                await started_server.stop()
-            # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
-            conn.close()
+            try:
+                if checkpoint_stop is not None:
+                    checkpoint_stop.set()
+                if checkpoint_task is not None:
+                    if not checkpoint_task.done():
+                        checkpoint_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await checkpoint_task
+            finally:
+                try:
+                    if started_server is not None:
+                        await started_server.stop()
+                finally:
+                    # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
+                    conn.close()
             raise
 
         self._conn = conn
@@ -171,22 +183,26 @@ class LmsdDaemon:
         if self._checkpoint_stop is not None:
             self._checkpoint_stop.set()
             self._checkpoint_stop = None
-        if self._checkpoint_task is not None:
-            task = self._checkpoint_task
-            self._checkpoint_task = None
-            if not task.done():
-                task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        if self._server is not None:
-            server = self._server
-            self._server = None
-            await server.stop()
+        task = self._checkpoint_task
+        self._checkpoint_task = None
+        server = self._server
+        self._server = None
         self._service = None
-        if self._conn is not None:
-            conn = self._conn
-            self._conn = None
-            conn.close()
+        conn = self._conn
+        self._conn = None
+        try:
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            try:
+                if server is not None:
+                    await server.stop()
+            finally:
+                if conn is not None:
+                    conn.close()
 
     async def serve_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Run the daemon until ``stop_event`` is set or a termination signal arrives."""
