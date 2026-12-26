@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -31,6 +32,8 @@ from live_quiz.schemas.contracts import (
     validate_questionnaire,
     validate_rubric,
 )
+from live_quiz.services.evaluation import EvaluationService
+from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
 _OBSERVATION_KINDS: frozenset[str] = frozenset({"INTRODUCED", "EXPLORED", "PRACTICED"})
@@ -125,9 +128,36 @@ class CoreService:
         conn: sqlite3.Connection,
         *,
         clock: Callable[[], str] | None = None,
+        http_host: str = "127.0.0.1",
+        http_port: int = 0,
+        checkpoint_interval_ms: int = 1000,
+        monotonic_clock: Callable[[], int] | None = None,
     ) -> None:
         self._conn = conn
         self._clock: Callable[[], str] = clock if clock is not None else _utc_now_iso
+        self._session = SessionService(
+            conn,
+            http_host=http_host,
+            http_port=http_port,
+            checkpoint_interval_ms=checkpoint_interval_ms,
+            monotonic_clock=monotonic_clock if monotonic_clock is not None else time.monotonic_ns,
+            wall_clock=self._clock,
+        )
+        self._evaluation = EvaluationService(
+            conn,
+            self._session,
+            wall_clock=self._clock,
+        )
+
+    @property
+    def session_service(self) -> SessionService:
+        """Return the daemon's session lifecycle service."""
+        return self._session
+
+    @property
+    def evaluation_service(self) -> EvaluationService:
+        """Return the daemon's evaluation service."""
+        return self._evaluation
 
     def dispatch(self, request: IpcRequest) -> dict[str, Any]:
         """Route a validated IpcRequest to the matching domain handler."""
@@ -140,6 +170,12 @@ class CoreService:
             "observe": self._observe,
             "assessment.register": self._assessment_register,
             "assessment.list": self._assessment_list,
+            "session.start": self._session_start,
+            "session.resume": self._session_resume,
+            "session.pause": self._session_pause,
+            "session.close_early": self._session_close_early,
+            "evaluate.fetch": self._evaluate_fetch,
+            "evaluate.submit": self._evaluate_submit,
         }
         handler = handlers.get(request.method)
         if handler is None:
@@ -240,6 +276,9 @@ class CoreService:
     def _status(self, params: dict[str, Any]) -> dict[str, Any]:
         scope, scoped_ws_id = self._resolve_scope(params)
         include_abandoned = _optional_bool(params, "include_abandoned")
+
+        # Why: AC-TIM-02 requires lazy monotonic deadline admission before reporting status.
+        self._session.admit_deadline()
 
         # Why: AC-SEC-04 requires the single daemon-wide ACTIVE attempt to be visible
         # even when querying status scoped to a different workspace.
@@ -490,3 +529,35 @@ class CoreService:
             for row in rows
         ]
         return {"assessments": assessments}
+
+    def _session_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        workspace_id = _require_non_empty_str(params, "workspace_id")
+        assessment_id = _require_non_empty_str(params, "assessment_id")
+        self._require_workspace(workspace_id)
+        return self._session.start(assessment_id, workspace_id)
+
+    def _session_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._session.resume(attempt_id)
+
+    def _session_pause(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._session.pause(attempt_id)
+
+    def _session_close_early(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._session.close_early(attempt_id)
+
+    def _evaluate_fetch(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._evaluation.fetch(attempt_id)
+
+    def _evaluate_submit(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        raw_evaluation: Any = params.get("evaluation")
+        if raw_evaluation is None:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "Parameter 'evaluation' is required and must not be null",
+            )
+        return self._evaluation.submit(attempt_id, raw_evaluation)
