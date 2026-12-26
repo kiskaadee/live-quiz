@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.ipc.protocol import IpcRequest
+from live_quiz.schemas import validate_evaluation
 from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.contracts import Attempt, Evaluation, Rubric
 from live_quiz.services.core import CoreService
@@ -959,13 +960,20 @@ def test_cr07_submit_integrity_error_fallback_handles_equal_and_mismatch(
 
 
 @pytest.mark.parametrize(
-    ("column", "operation"),
+    ("column", "operation", "corrupt_json"),
     [
-        ("questionnaire_json", "fetch"),
-        ("rubric_json", "fetch"),
-        ("rubric_json", "submit"),
-        ("payload_json", "fetch"),
-        ("evaluation_json", "submit"),
+        ("questionnaire_json", "fetch", "{not-json"),
+        ("questionnaire_json", "fetch", '{"schema_version": 2}'),
+        ("questionnaire_json", "fetch", '{"schema_version": 1}'),
+        ("rubric_json", "fetch", "{not-json"),
+        ("rubric_json", "fetch", '{"schema_version": 2}'),
+        ("rubric_json", "fetch", '{"schema_version": 1}'),
+        ("rubric_json", "submit", "{not-json"),
+        ("rubric_json", "submit", '{"schema_version": 2}'),
+        ("payload_json", "fetch", "{not-json"),
+        ("evaluation_json", "submit", "{not-json"),
+        ("evaluation_json", "submit", '{"schema_version": 2}'),
+        ("evaluation_json", "submit", '{"schema_version": 1}'),
     ],
 )
 def test_cr09_corrupt_stored_json_raises_corrupt_exit_12(
@@ -974,6 +982,7 @@ def test_cr09_corrupt_stored_json_raises_corrupt_exit_12(
     world: dict[str, str],
     column: str,
     operation: str,
+    corrupt_json: str,
 ) -> None:
     session = _make_session_service(db_conn, clocks=clocks)
     eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
@@ -990,18 +999,18 @@ def test_cr09_corrupt_stored_json_raises_corrupt_exit_12(
     if column == "questionnaire_json":
         db_conn.execute(
             "UPDATE assessments SET questionnaire_json = ? WHERE assessment_id = ?",
-            ("{not-json", world["timed_asmt"]),
+            (corrupt_json, world["timed_asmt"]),
         )
     elif column == "rubric_json":
         db_conn.execute(
             "UPDATE assessments SET rubric_json = ? WHERE assessment_id = ?",
-            ("{not-json", world["timed_asmt"]),
+            (corrupt_json, world["timed_asmt"]),
         )
     elif column == "payload_json":
         db_conn.execute(
             "UPDATE attempt_responses SET payload_json = ? "
             "WHERE attempt_id = ? AND question_id = ?",
-            ("{not-json", attempt_id, "q1"),
+            (corrupt_json, attempt_id, "q1"),
         )
     elif column == "evaluation_json":
         db_conn.execute(
@@ -1011,7 +1020,7 @@ def test_cr09_corrupt_stored_json_raises_corrupt_exit_12(
             )
             VALUES (?, ?, ?, ?, ?)
             """,
-            ("eval-corrupt", attempt_id, world["timed_asmt"], "{not-json", clocks.wall_iso),
+            ("eval-corrupt", attempt_id, world["timed_asmt"], corrupt_json, clocks.wall_iso),
         )
     db_conn.commit()
 
@@ -1083,6 +1092,7 @@ def test_cr17_submit_rejects_invalid_schema_version_exit_3(
         eval_svc.submit(attempt_id, payload)
     assert exc_info.value.code == "UNSUPPORTED_SCHEMA_VERSION"
     assert exc_info.value.exit_code == 3
+    assert _get_evaluation_rows(db_conn, attempt_id) == []
 
 
 @pytest.mark.parametrize(
@@ -1123,6 +1133,7 @@ def test_cr17_submit_confidence_boundaries(
             eval_svc.submit(attempt_id, payload)
         assert exc_info.value.code == "VALIDATION_ERROR"
         assert exc_info.value.exit_code == 2
+        assert _get_evaluation_rows(db_conn, attempt_id) == []
 
 
 def test_cr17_submit_rejects_duplicate_criterion_id(
@@ -1147,6 +1158,7 @@ def test_cr17_submit_rejects_duplicate_criterion_id(
         eval_svc.submit(attempt_id, payload)
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
+    assert _get_evaluation_rows(db_conn, attempt_id) == []
 
 
 @pytest.mark.parametrize(
@@ -1194,6 +1206,7 @@ def test_cr17_submit_evidence_first_negative_matrix(
         eval_svc.submit(attempt_id, payload)
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
+    assert _get_evaluation_rows(db_conn, attempt_id) == []
 
 
 def test_cr17_submit_on_completed_attempt_succeeds(
@@ -1225,15 +1238,13 @@ def test_cr17_submit_on_completed_attempt_succeeds(
 
 
 def test_cr21_validate_evaluation_exported_from_schemas() -> None:
-    from live_quiz.schemas import validate_evaluation  # type: ignore[attr-defined]
-
     valid_payload = _make_triad_evaluation(
         attempt_id="att-1",
         assessment_id="asmt-1",
         obj_1="obj-1",
         obj_2="obj-2",
     )
-    validated = validate_evaluation(valid_payload)  # pyright: ignore[reportUnknownVariableType]
+    validated = validate_evaluation(valid_payload)
     assert isinstance(validated, Evaluation)
     assert validated.attempt_id == "att-1"
     assert validated.schema_version == 1

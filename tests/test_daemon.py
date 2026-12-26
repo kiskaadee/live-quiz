@@ -1,4 +1,4 @@
-"""Red TDD tests for live_quiz.daemon (lmsd CLI, fail-closed startup, reconciliation, IPC)."""
+"""Tests for live_quiz.daemon (lmsd CLI, fail-closed startup, reconciliation, IPC)."""
 
 from __future__ import annotations
 
@@ -444,8 +444,10 @@ def test_daemon_stop_cancels_checkpoint_task_cleanly(tmp_path: Path) -> None:
     async def scenario() -> None:
         tasks_before = set(asyncio.all_tasks())
         await daemon.start()
+        new_tasks = set(asyncio.all_tasks()) - tasks_before
+        assert new_tasks, "Expected daemon.start() to spawn a background checkpoint task"
         await asyncio.sleep(0)
-        await daemon.stop()
+        await asyncio.wait_for(daemon.stop(), timeout=2.0)
 
         leaked_tasks = set(asyncio.all_tasks()) - tasks_before
         assert not leaked_tasks, f"Pending tasks leaked after stop(): {leaked_tasks}"
@@ -580,7 +582,7 @@ def test_daemon_stop_cleans_up_socket_and_conn_when_checkpoint_task_crashes(
 
         assert crashed_once is True
         try:
-            with contextlib.suppress(RuntimeError):
+            with pytest.raises(RuntimeError, match="boom"):
                 await daemon.stop()
 
             assert not socket_path.exists(), (

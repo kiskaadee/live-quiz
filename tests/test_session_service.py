@@ -885,9 +885,19 @@ def test_exact_deadline_boundary(
         ("q_single", ["a"]),
         ("q_code", ["print(1)"]),
         ("q_multi", "x"),
+        ("q_multi", [1]),
         ("q_map_order", "s1"),
+        ("q_map_order", [1]),
+        ("q_map_order", [True]),
         ("q_map_assoc", "k1"),
+        ("q_map_assoc", {1: "v"}),
+        ("q_map_assoc", {"k": 1}),
         pytest.param("q_text", "x" * (1024 * 1024 + 1), id="q_text-oversized_1mb_plus_1"),
+        pytest.param(
+            "q_text",
+            "é" * (1024 * 1024 // 2),
+            id="q_text-multibyte_utf8_exceeds_1mb_bytes",
+        ),
     ],
 )
 def test_response_payload_validation_rejects_invalid_and_oversized_inputs(
@@ -946,6 +956,61 @@ def test_response_payload_accepts_explicit_empty_string_for_string_primitives(
     result = action(attempt_id, question_id, "")
     assert result["response_status"] == expected_status
     assert _get_responses(db_conn, attempt_id)[question_id] == (expected_status, "")
+
+
+@pytest.mark.parametrize("method_name", ["autosave_response", "submit_response"])
+@pytest.mark.parametrize(
+    ("question_id", "valid_payload"),
+    [
+        ("q_map_order", ["a", "b"]),
+        ("q_map_order", []),
+        ("q_map_assoc", {"k": "v"}),
+        ("q_map_assoc", {}),
+    ],
+)
+def test_response_payload_accepts_valid_mapping_primitives(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    method_name: str,
+    question_id: str,
+    valid_payload: Any,
+) -> None:
+    """CR-35: Accept valid list[str]/dict[str, str] (including empty) for mapping questions."""
+    asmt_id = _register_assessment(
+        db_conn,
+        clocks,
+        workspace_id=world["ws_alpha"],
+        questionnaire=_make_all_primitives_questionnaire(
+            world["obj_id"],
+            timing={"mode": "untimed", "time_limit_seconds": None},
+        ),
+        rubric=_make_all_primitives_rubric(world["obj_id"]),
+    )
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(asmt_id, world["ws_alpha"])["attempt_id"]
+    expected_status = "DRAFT" if method_name == "autosave_response" else "SUBMITTED"
+
+    action = getattr(svc, method_name)
+    result = action(attempt_id, question_id, valid_payload)
+    assert result["response_status"] == expected_status
+    assert _get_responses(db_conn, attempt_id)[question_id] == (expected_status, valid_payload)
+
+
+def test_response_payload_accepts_exact_max_byte_size(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    """CR-35: Exact MAX_RESPONSE_PAYLOAD_BYTES JSON-encoded payload is accepted."""
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+    # JSON quotes add 2 bytes around the ASCII string.
+    exact_payload = "a" * (1024 * 1024 - 2)
+
+    result = svc.submit_response(attempt_id, "q1", exact_payload)
+    assert result["response_status"] == "SUBMITTED"
+    assert _get_responses(db_conn, attempt_id)["q1"] == ("SUBMITTED", exact_payload)
 
 
 def test_adopt_preexisting_active_attempt_with_reset_monotonic_clock(
@@ -1081,6 +1146,8 @@ def test_exact_deadline_boundary_matrix(
         assert row["terminated_at"] is not None
         assert [r["disposition"] for r in _get_interaction_rows(db_conn, attempt_id)] == ["OPEN"]
         assert svc.redeem_bootstrap_token(token) is None
+        if operation in ("autosave_response", "submit_response"):
+            assert _get_responses(db_conn, attempt_id)["q1"] == ("UNANSWERED", None)
         return
 
     result = invoke()
@@ -1213,6 +1280,8 @@ def test_absorbing_terminal_states_reject_all_six_transitions(
         clocks.mono_ns += 60 * _NS_PER_SECOND
         assert svc.admit_deadline() is True
 
+    before_row = _get_attempt_row(db_conn, attempt_id)
+    before_responses = _get_responses(db_conn, attempt_id)
     actions = {
         "autosave_response": lambda: svc.autosave_response(attempt_id, "q1", "draft"),
         "submit_response": lambda: svc.submit_response(attempt_id, "q1", "final"),
@@ -1225,7 +1294,11 @@ def test_absorbing_terminal_states_reject_all_six_transitions(
         actions[operation]()
     assert exc.value.code == "INVALID_STATE_TRANSITION"
     assert exc.value.exit_code == 15
-    assert _get_attempt_row(db_conn, attempt_id)["status"] == terminal_status
+    after_row = _get_attempt_row(db_conn, attempt_id)
+    assert after_row["status"] == terminal_status
+    assert after_row["accumulated_active_ns"] == before_row["accumulated_active_ns"]
+    assert after_row["terminated_at"] == before_row["terminated_at"]
+    assert _get_responses(db_conn, attempt_id) == before_responses
     assert len(_get_interaction_rows(db_conn, attempt_id)) == 1
 
 

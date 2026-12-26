@@ -1,4 +1,4 @@
-"""Red TDD tests for CoreService IPC dispatch (workspace, status, catalog, observe, assessment)."""
+"""Tests for CoreService IPC dispatch (workspace, status, catalog, observe, assessment)."""
 
 from __future__ import annotations
 

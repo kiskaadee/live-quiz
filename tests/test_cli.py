@@ -1,4 +1,4 @@
-"""Red TDD tests for live_quiz.cli (learningctl offline validate, workspace, live IPC flow)."""
+"""Tests for live_quiz.cli (learningctl offline validate, workspace, live IPC flow)."""
 
 from __future__ import annotations
 
