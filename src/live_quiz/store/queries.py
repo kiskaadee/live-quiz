@@ -318,6 +318,36 @@ def list_assessment_objective_ids(conn: sqlite3.Connection, assessment_id: str) 
     return [str(row[0]) for row in rows]
 
 
+def get_assessment_by_id(conn: sqlite3.Connection, assessment_id: str) -> dict[str, Any] | None:
+    """Fetch an assessment row by its primary key, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT
+            assessment_id,
+            workspace_id,
+            schema_version,
+            questionnaire_json,
+            rubric_json,
+            questionnaire_sha256,
+            created_at
+        FROM assessments
+        WHERE assessment_id = ?
+        """,
+        (assessment_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "assessment_id": str(row[0]),
+        "workspace_id": str(row[1]),
+        "schema_version": int(row[2]),
+        "questionnaire_json": str(row[3]),
+        "rubric_json": str(row[4]),
+        "questionnaire_sha256": str(row[5]) if row[5] is not None else None,
+        "created_at": str(row[6]),
+    }
+
+
 def list_assessments(
     conn: sqlite3.Connection,
     *,
@@ -352,6 +382,234 @@ def list_assessments(
         }
         for row in rows
     ]
+
+
+# --- Attempts & Responses ---
+
+
+def get_attempt_by_id(conn: sqlite3.Connection, attempt_id: str) -> dict[str, Any] | None:
+    """Fetch an attempt row by its primary key, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            schema_version,
+            status,
+            accumulated_active_ns,
+            time_limit_ns,
+            wall_clock_duration_ns,
+            created_at,
+            updated_at,
+            terminated_at
+        FROM attempts
+        WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "attempt_id": str(row[0]),
+        "assessment_id": str(row[1]),
+        "workspace_id": str(row[2]),
+        "schema_version": int(row[3]),
+        "status": str(row[4]),
+        "accumulated_active_ns": int(row[5]),
+        "time_limit_ns": int(row[6]) if row[6] is not None else None,
+        "wall_clock_duration_ns": int(row[7]),
+        "created_at": str(row[8]),
+        "updated_at": str(row[9]),
+        "terminated_at": str(row[10]) if row[10] is not None else None,
+    }
+
+
+def has_non_terminal_attempt_for_assessment(
+    conn: sqlite3.Connection,
+    assessment_id: str,
+) -> bool:
+    """Return True if any ACTIVE or PAUSED attempt exists for the given assessment."""
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM attempts
+        WHERE assessment_id = ? AND status IN ('ACTIVE', 'PAUSED')
+        LIMIT 1
+        """,
+        (assessment_id,),
+    ).fetchone()
+    return row is not None
+
+
+def insert_attempt(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    assessment_id: str,
+    workspace_id: str,
+    schema_version: int,
+    status: str,
+    accumulated_active_ns: int,
+    time_limit_ns: int | None,
+    wall_clock_duration_ns: int,
+    created_at: str,
+    updated_at: str,
+) -> None:
+    """Insert a new attempt row."""
+    conn.execute(
+        """
+        INSERT INTO attempts (
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            schema_version,
+            status,
+            accumulated_active_ns,
+            time_limit_ns,
+            wall_clock_duration_ns,
+            created_at,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            schema_version,
+            status,
+            accumulated_active_ns,
+            time_limit_ns,
+            wall_clock_duration_ns,
+            created_at,
+            updated_at,
+        ),
+    )
+
+
+def update_attempt_state(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    status: str,
+    accumulated_active_ns: int,
+    wall_clock_duration_ns: int,
+    updated_at: str,
+    terminated_at: str | None = None,
+) -> None:
+    """Update an attempt's lifecycle status, timing totals, and optional terminated_at."""
+    conn.execute(
+        """
+        UPDATE attempts
+        SET
+            status = ?,
+            accumulated_active_ns = ?,
+            wall_clock_duration_ns = ?,
+            updated_at = ?,
+            terminated_at = ?
+        WHERE attempt_id = ?
+        """,
+        (
+            status,
+            accumulated_active_ns,
+            wall_clock_duration_ns,
+            updated_at,
+            terminated_at,
+            attempt_id,
+        ),
+    )
+
+
+def update_attempt_timing(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    accumulated_active_ns: int,
+    wall_clock_duration_ns: int,
+    updated_at: str,
+) -> None:
+    """Persist updated monotonic active time and wall-clock duration for an attempt."""
+    conn.execute(
+        """
+        UPDATE attempts
+        SET
+            accumulated_active_ns = ?,
+            wall_clock_duration_ns = ?,
+            updated_at = ?
+        WHERE attempt_id = ?
+        """,
+        (accumulated_active_ns, wall_clock_duration_ns, updated_at, attempt_id),
+    )
+
+
+def upsert_attempt_response(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    question_id: str,
+    response_status: str,
+    payload_json: str | None,
+    updated_at: str,
+) -> None:
+    """Insert or update a question response row preserving the Response State Triad."""
+    conn.execute(
+        """
+        INSERT INTO attempt_responses (
+            attempt_id, question_id, response_status, payload_json, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(attempt_id, question_id) DO UPDATE SET
+            response_status = excluded.response_status,
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at
+        """,
+        (attempt_id, question_id, response_status, payload_json, updated_at),
+    )
+
+
+def list_attempt_responses(conn: sqlite3.Connection, attempt_id: str) -> list[dict[str, Any]]:
+    """List all response rows for an attempt ordered deterministically by question_id."""
+    rows = conn.execute(
+        """
+        SELECT attempt_id, question_id, response_status, payload_json, updated_at
+        FROM attempt_responses
+        WHERE attempt_id = ?
+        ORDER BY question_id
+        """,
+        (attempt_id,),
+    ).fetchall()
+    return [
+        {
+            "attempt_id": str(row[0]),
+            "question_id": str(row[1]),
+            "response_status": str(row[2]),
+            "payload_json": str(row[3]) if row[3] is not None else None,
+            "updated_at": str(row[4]),
+        }
+        for row in rows
+    ]
+
+
+def insert_interaction(
+    conn: sqlite3.Connection,
+    *,
+    interaction_id: str,
+    attempt_id: str,
+    disposition: str,
+    created_at: str,
+    updated_at: str,
+) -> None:
+    """Insert a 1:1 post-attempt interaction row."""
+    conn.execute(
+        """
+        INSERT INTO interactions (
+            interaction_id, attempt_id, disposition, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (interaction_id, attempt_id, disposition, created_at, updated_at),
+    )
 
 
 # --- Status Queries ---
