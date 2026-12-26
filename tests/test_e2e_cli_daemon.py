@@ -621,6 +621,8 @@ def test_e2e_session_to_evaluation_lifecycle(tmp_path: Path) -> None:
         assert rc == 0 and err == ""
         assert retry_env["data"]["attempt_id"] == attempt_id
         assert retry_env["data"]["idempotent"] is True
+        assert retry_env["data"]["evaluation_id"] == submit_env["data"]["evaluation_id"]
+        assert retry_env["data"]["created_at"] == submit_env["data"]["created_at"]
 
         conflict_eval: dict[str, Any] = {
             **evaluation,

@@ -16,6 +16,7 @@ import pytest
 
 from live_quiz import cli
 from live_quiz.daemon import DaemonConfig, LmsdDaemon
+from live_quiz.ipc.protocol import MAX_FRAME_BYTES
 from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
     CliErrorEnvelope,
@@ -1231,54 +1232,102 @@ def test_evaluate_fetch_gated_until_terminal(
         assert len(fetch_env.data["rubric"]["criteria"]) == 1
 
 
-def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
+def _start_and_close_two_question_attempt(
+    tmp_path: Path,
+    ws_dir: Path,
+    socket_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[str, str, str]:
+    """Register a 2-question assessment, start and close an attempt; return (obj, asmt, att)."""
+    objective_id, assessment_id = _bootstrap_registered_assessment(
+        tmp_path, ws_dir, socket_path, monkeypatch, capsys, two_questions=True
+    )
+    assert (
+        cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "start",
+                "--assessment-id",
+                assessment_id,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    attempt_id = cast(
+        str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
+    )
+    assert (
+        cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "close-early",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+    return objective_id, assessment_id, attempt_id
+
+
+class _OversizedJsonBuffer(io.BufferedIOBase):
+    """Memory-light readable buffer yielding > MAX_FRAME_BYTES of spaces followed by '{}'."""
+
+    name = "<stdin>"
+
+    def __init__(self, padding_bytes: int) -> None:
+        super().__init__()
+        self._remaining_padding = padding_bytes
+        self._tail = b"{}"
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = bytearray(b" " * self._remaining_padding)
+            self._remaining_padding = 0
+            chunks.extend(self._tail)
+            self._tail = b""
+            return bytes(chunks)
+        if size == 0:
+            return b""
+        out = bytearray()
+        if self._remaining_padding > 0:
+            take = min(size, self._remaining_padding)
+            out.extend(b" " * take)
+            self._remaining_padding -= take
+            size -= take
+        if size > 0 and self._tail:
+            out.extend(self._tail[:size])
+            self._tail = self._tail[size:]
+        return bytes(out)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+
+def test_evaluate_submit_from_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify evaluate submit via file, reordered stdin retry, conflict (exit 8), and bad JSON."""
+    """evaluate submit accepts a schema-valid JSON file and returns idempotent: False."""
     ws_dir = tmp_path / "study"
     ws_dir.mkdir()
 
     with _running_daemon(tmp_path) as socket_path:
-        objective_id, assessment_id = _bootstrap_registered_assessment(
-            tmp_path, ws_dir, socket_path, monkeypatch, capsys, two_questions=True
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
         )
-
-        assert (
-            cli.main(
-                [
-                    "--socket-path",
-                    str(socket_path),
-                    "session",
-                    "start",
-                    "--assessment-id",
-                    assessment_id,
-                    "--json",
-                ]
-            )
-            == 0
-        )
-        attempt_id = cast(
-            str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
-        )
-
-        assert (
-            cli.main(
-                [
-                    "--socket-path",
-                    str(socket_path),
-                    "session",
-                    "close-early",
-                    "--attempt-id",
-                    attempt_id,
-                    "--json",
-                ]
-            )
-            == 0
-        )
-        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
-
         eval_payload = _make_unanswered_evaluation(
             attempt_id=attempt_id,
             assessment_id=assessment_id,
@@ -1288,7 +1337,6 @@ def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
         )
         eval_path = _write_json(tmp_path / "evaluation.json", eval_payload)
 
-        # 1. File path submission -> idempotent: False
         rc = cli.main(
             [
                 "--socket-path",
@@ -1308,8 +1356,50 @@ def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
         assert first_env.command == "evaluate submit"
         assert first_env.data["attempt_id"] == attempt_id
         assert first_env.data["idempotent"] is False
+        assert first_env.data["evaluation_id"]
+        assert first_env.data["created_at"]
 
-        # 2. Stdin submission with reordered criterion_results -> idempotent: True
+
+def test_evaluate_submit_reordered_stdin_is_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reordered stdin retry returns idempotent: True with matching evaluation_id and created_at."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        eval_payload = _make_unanswered_evaluation(
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            question_ids=["q1", "q2"],
+            criterion_ids=["c1", "c2"],
+        )
+        eval_path = _write_json(tmp_path / "evaluation.json", eval_payload)
+
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "evaluate",
+                    "submit",
+                    "--attempt-id",
+                    attempt_id,
+                    "--evaluation",
+                    str(eval_path),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        first_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
         reordered_payload = _make_unanswered_evaluation(
             attempt_id=attempt_id,
             assessment_id=assessment_id,
@@ -1338,8 +1428,49 @@ def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
         assert retry_env.command == "evaluate submit"
         assert retry_env.data["attempt_id"] == attempt_id
         assert retry_env.data["idempotent"] is True
+        assert retry_env.data["evaluation_id"] == first_env.data["evaluation_id"]
+        assert retry_env.data["created_at"] == first_env.data["created_at"]
 
-        # 3. Conflicting submission -> CONFLICT_EVALUATION_MISMATCH (exit 8)
+
+def test_evaluate_submit_conflicting_payload_returns_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conflicting evaluation submission fails closed with CONFLICT_EVALUATION_MISMATCH (exit 8)."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        eval_payload = _make_unanswered_evaluation(
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            question_ids=["q1", "q2"],
+            criterion_ids=["c1", "c2"],
+        )
+        eval_path = _write_json(tmp_path / "evaluation.json", eval_payload)
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "evaluate",
+                    "submit",
+                    "--attempt-id",
+                    attempt_id,
+                    "--evaluation",
+                    str(eval_path),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
         conflict_payload = _make_unanswered_evaluation(
             attempt_id=attempt_id,
             assessment_id=assessment_id,
@@ -1369,8 +1500,115 @@ def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
         assert conflict_env.command == "evaluate submit"
         assert conflict_env.error.code == "CONFLICT_EVALUATION_MISMATCH"
 
-        # 4. Invalid JSON on stdin -> VALIDATION_ERROR (exit 2)
-        monkeypatch.setattr("sys.stdin", io.StringIO("{not-valid-json"))
+
+def test_evaluate_submit_invalid_stdin_json_returns_validation_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid JSON on stdin returns VALIDATION_ERROR (exit 2) without reaching lmsd."""
+    socket_path = tmp_path / "unused.sock"
+    monkeypatch.setattr("sys.stdin", io.StringIO("{not-valid-json"))
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            "-",
+            "--json",
+        ]
+    )
+    assert rc == 2
+    bad_json_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert bad_json_env.cli_schema_version == 1
+    assert bad_json_env.ok is False
+    assert bad_json_env.command == "evaluate submit"
+    assert bad_json_env.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("dir_kind", ["outside", "git_only"])
+def test_session_start_without_workspace_marker_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dir_kind: str,
+) -> None:
+    """session start outside a workspace or inside a .git-only dir returns WORKSPACE_NOT_FOUND."""
+    target_dir = tmp_path / dir_kind
+    target_dir.mkdir()
+    if dir_kind == "git_only":
+        (target_dir / ".git").mkdir()
+    monkeypatch.chdir(target_dir)
+    socket_path = tmp_path / "unused.sock"
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "session",
+            "start",
+            "--assessment-id",
+            "asmt_any",
+            "--json",
+        ]
+    )
+    assert rc == 9
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "session start"
+    assert envelope.error.code == "WORKSPACE_NOT_FOUND"
+
+
+def test_evaluate_submit_missing_file_returns_validation_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """evaluate submit with a missing evaluation file returns VALIDATION_ERROR (exit 2)."""
+    socket_path = tmp_path / "unused.sock"
+    missing_path = tmp_path / "missing.json"
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            str(missing_path),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("raw_json", ["[]", '"str"'])
+def test_evaluate_submit_stdin_non_mapping_json_returns_validation_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_json: str,
+) -> None:
+    """evaluate submit --evaluation - rejects non-mapping JSON values with VALIDATION_ERROR."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, _assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(raw_json))
         rc = cli.main(
             [
                 "--socket-path",
@@ -1385,11 +1623,155 @@ def test_evaluate_submit_file_stdin_idempotency_conflict_and_invalid_json(
             ]
         )
         assert rc == 2
-        bad_json_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
-        assert bad_json_env.cli_schema_version == 1
-        assert bad_json_env.ok is False
-        assert bad_json_env.command == "evaluate submit"
-        assert bad_json_env.error.code == "VALIDATION_ERROR"
+        envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+        assert envelope.ok is False
+        assert envelope.command == "evaluate submit"
+        assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_session_pause_unknown_attempt_returns_not_found(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """session pause for an unknown attempt_id returns NOT_FOUND (exit 5)."""
+    with _running_daemon(tmp_path) as socket_path:
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "session",
+                "pause",
+                "--attempt-id",
+                "att_missing",
+                "--json",
+            ]
+        )
+        assert rc == 5
+        envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+        assert envelope.ok is False
+        assert envelope.command == "session pause"
+        assert envelope.error.code == "NOT_FOUND"
+
+
+def test_evaluate_fetch_unknown_attempt_returns_not_found(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """evaluate fetch for an unknown attempt_id returns NOT_FOUND (exit 5)."""
+    with _running_daemon(tmp_path) as socket_path:
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "evaluate",
+                "fetch",
+                "--attempt-id",
+                "att_missing",
+                "--json",
+            ]
+        )
+        assert rc == 5
+        envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+        assert envelope.ok is False
+        assert envelope.command == "evaluate fetch"
+        assert envelope.error.code == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_evaluate_submit_stdin_rejects_non_standard_json_constants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    constant: str,
+) -> None:
+    """CR-11: evaluate submit --evaluation - rejects NaN/Infinity with VALIDATION_ERROR."""
+    socket_path = tmp_path / "unused.sock"
+    raw = f'{{"score": {constant}}}'.encode()
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            "-",
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_evaluate_submit_stdin_rejects_invalid_utf8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CR-11: evaluate submit --evaluation - rejects invalid UTF-8 bytes with VALIDATION_ERROR."""
+    socket_path = tmp_path / "unused.sock"
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="utf-8"))
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            "-",
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_evaluate_submit_stdin_rejects_oversized_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CR-11: evaluate submit --evaluation - rejects payloads > MAX_FRAME_BYTES locally."""
+    socket_path = tmp_path / "unused.sock"
+    buf = _OversizedJsonBuffer(MAX_FRAME_BYTES + 1)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(buf, encoding="utf-8"))
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            "-",
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"
 
 
 @pytest.mark.parametrize("case", ["extra_field", "missing_criteria", "invalid_failure_mode"])

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from live_quiz.ipc.client import send_request
 from live_quiz.ipc.errors import IpcDomainError
+from live_quiz.ipc.protocol import MAX_FRAME_BYTES
 from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
@@ -80,6 +81,56 @@ def _emit_error(
     else:
         print(f"learningctl: {code}: {message}", file=sys.stderr)
     return exit_code_for_error(code)
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    """Reject non-standard JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
+def _load_json_stdin(*, label: str) -> Any:
+    """Read bounded UTF-8 strict JSON from stdin, raising IpcDomainError on failure."""
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        try:
+            raw_bytes: bytes = buf.read(MAX_FRAME_BYTES + 1)
+        except OSError as exc:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Failed to read {label} from stdin: {exc}",
+            ) from exc
+        if len(raw_bytes) > MAX_FRAME_BYTES:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"{label} stdin exceeds maximum size of {MAX_FRAME_BYTES} bytes",
+            )
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Failed to decode {label} from stdin as UTF-8: {exc}",
+            ) from exc
+    else:
+        try:
+            raw_text = sys.stdin.read(MAX_FRAME_BYTES + 1)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Failed to read {label} from stdin: {exc}",
+            ) from exc
+        if len(raw_text.encode("utf-8")) > MAX_FRAME_BYTES:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"{label} stdin exceeds maximum size of {MAX_FRAME_BYTES} bytes",
+            )
+    try:
+        return json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise IpcDomainError(
+            "VALIDATION_ERROR",
+            f"Invalid JSON in {label} stdin: {exc}",
+        ) from exc
 
 
 def _load_json_file(
@@ -375,20 +426,7 @@ def _handle_evaluate_fetch(args: argparse.Namespace, socket_path: Path) -> dict[
 def _handle_evaluate_submit(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
     """Submit an evaluation JSON payload from a file path or stdin ('-')."""
     if args.evaluation == "-":
-        try:
-            raw_text = sys.stdin.read()
-        except (OSError, UnicodeDecodeError) as exc:
-            raise IpcDomainError(
-                "VALIDATION_ERROR",
-                f"Failed to read evaluation from stdin: {exc}",
-            ) from exc
-        try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            raise IpcDomainError(
-                "VALIDATION_ERROR",
-                f"Invalid JSON in evaluation stdin: {exc}",
-            ) from exc
+        payload = _load_json_stdin(label="evaluation")
     else:
         payload = _load_json_file(Path(args.evaluation), label="evaluation")
 
