@@ -18,7 +18,6 @@ from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
     CliErrorEnvelope,
     CliSuccessEnvelope,
-    exit_code_for_error,
 )
 from live_quiz.schemas.contracts import audit_fingerprint, validate_questionnaire
 from live_quiz.store.admin import provision_db
@@ -186,7 +185,7 @@ def test_validate_offline_rejects_unknown_extra_field(
 
     exit_code = cli.main(["validate", "--questionnaire", str(q_path), "--json"])
 
-    assert exit_code == exit_code_for_error("VALIDATION_ERROR")
+    assert exit_code == 2
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
     assert envelope.ok is False
@@ -203,7 +202,7 @@ def test_validate_offline_rejects_unsupported_schema_version(
 
     exit_code = cli.main(["validate", "--questionnaire", str(q_path), "--json"])
 
-    assert exit_code == exit_code_for_error("UNSUPPORTED_SCHEMA_VERSION")
+    assert exit_code == 3
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
     assert envelope.ok is False
@@ -230,7 +229,7 @@ def test_validate_offline_rejects_mismatched_questionnaire_rubric_pair(
         ]
     )
 
-    assert exit_code == exit_code_for_error("VALIDATION_ERROR")
+    assert exit_code == 2
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
     assert envelope.ok is False
@@ -249,7 +248,7 @@ def test_git_only_directory_without_marker_fails_closed(
 
     exit_code = cli.main(["status", "--json", "--socket-path", str(socket_path)])
 
-    assert exit_code == exit_code_for_error("WORKSPACE_NOT_FOUND")
+    assert exit_code == 9
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
     assert envelope.ok is False
@@ -444,7 +443,7 @@ def test_unregistered_workspace_marker_fails_closed_without_overwriting(
     with _running_daemon(tmp_path) as socket_path:
         exit_code = cli.main(["--socket-path", str(socket_path), "init", "--json"])
 
-    assert exit_code == exit_code_for_error("UNREGISTERED_WORKSPACE_MARKER")
+    assert exit_code == 4
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
     assert envelope.ok is False
@@ -457,3 +456,267 @@ def test_admin_subcommands_are_rejected(admin_cmd: str) -> None:
     """Verify AC-SVC-08: learningctl exposes no admin/DB-provisioning subcommands."""
     exit_code = cli.main([admin_cmd])
     assert exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["validate", "--json"],
+        ["--json", "observe", "--kind", "INTRODUCED"],
+        ["status", "--unknown-flag", "--json"],
+        ["--json", "--bogus"],
+        ["observe", "--objective-id", "obj-1", "--kind", "NOT_A_KIND", "--json"],
+    ],
+)
+def test_argparse_error_with_json_emits_validation_error_envelope(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CR-03: argparse failures with --json emit a CliErrorEnvelope and exit 2."""
+    exit_code = cli.main(argv)
+
+    assert exit_code == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["validate", "--help"], []])
+def test_help_and_empty_argv_exit_zero(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CR-03: --help and bare invocation still exit 0 with usage text."""
+    exit_code = cli.main(argv)
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "usage:" in captured.out.lower()
+
+
+def test_nested_subdirectory_resolves_ancestor_workspace_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CR-11: nested workspace/a/b/c resolves marker in workspace/."""
+    ws_dir = tmp_path / "workspace"
+    nested_dir = ws_dir / "a" / "b" / "c"
+    nested_dir.mkdir(parents=True)
+    # Place a .git dir inside an intermediate ancestor to verify .learning-workspace still wins.
+    (ws_dir / "a" / ".git").mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        monkeypatch.chdir(ws_dir)
+        assert (
+            cli.main(["--socket-path", str(socket_path), "init", "--name", "root-ws", "--json"])
+            == 0
+        )
+        init_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        workspace_id = init_env.data["workspace_id"]
+
+        monkeypatch.chdir(nested_dir)
+        exit_code = cli.main(["--socket-path", str(socket_path), "status", "--json"])
+
+    assert exit_code == 0
+    status_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert status_env.data["scope"] == "workspace"
+    assert status_env.data["workspace_id"] == workspace_id
+
+
+def test_validate_reports_missing_questionnaire_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CR-12: missing input JSON returns VALIDATION_ERROR envelope and exit 2."""
+    missing_path = tmp_path / "missing-questionnaire.json"
+
+    exit_code = cli.main(["validate", "--questionnaire", str(missing_path), "--json"])
+
+    assert exit_code == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_validate_reports_malformed_questionnaire_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CR-12: invalid JSON syntax returns VALIDATION_ERROR envelope and exit 2."""
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+
+    exit_code = cli.main(["validate", "--questionnaire", str(bad_path), "--json"])
+
+    assert exit_code == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("raw_content", "expected_exit", "expected_code"),
+    [
+        ("{broken-json", 4, "UNREGISTERED_WORKSPACE_MARKER"),
+        (
+            json.dumps({"schema_version": 2, "workspace_id": "ws-1"}),
+            3,
+            "UNSUPPORTED_SCHEMA_VERSION",
+        ),
+        (
+            json.dumps({"schema_version": 1, "workspace_id": "ws-1", "extra": True}),
+            4,
+            "UNREGISTERED_WORKSPACE_MARKER",
+        ),
+        (
+            json.dumps({"schema_version": 1}),
+            4,
+            "UNREGISTERED_WORKSPACE_MARKER",
+        ),
+    ],
+)
+def test_invalid_workspace_marker_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_content: str,
+    expected_exit: int,
+    expected_code: str,
+) -> None:
+    """Verify CR-12: malformed, extra-field, missing-field, or unsupported markers fail closed."""
+    ws_dir = tmp_path / "bad-ws"
+    ws_dir.mkdir()
+    (ws_dir / ".learning-workspace").write_text(raw_content, encoding="utf-8")
+    monkeypatch.chdir(ws_dir)
+
+    exit_code = cli.main(
+        ["status", "--json", "--socket-path", str(tmp_path / "unused.sock")]
+    )
+
+    assert exit_code == expected_exit
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == expected_code
+
+
+def test_init_fails_closed_on_dangling_workspace_marker_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CR-16: init must not silently overwrite a dangling .learning-workspace symlink."""
+    ws_dir = tmp_path / "symlink-ws"
+    ws_dir.mkdir()
+    dangling_target = tmp_path / "nonexistent-marker-target.json"
+    marker_path = ws_dir / ".learning-workspace"
+    marker_path.symlink_to(dangling_target)
+    monkeypatch.chdir(ws_dir)
+
+    with _running_daemon(tmp_path) as socket_path:
+        exit_code = cli.main(["--socket-path", str(socket_path), "init", "--json"])
+
+    assert exit_code == 4
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "UNREGISTERED_WORKSPACE_MARKER"
+    assert marker_path.is_symlink()
+    assert marker_path.readlink() == dangling_target
+
+
+def test_find_workspace_marker_oserror_returns_json_error_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CR-16: OSError while probing .learning-workspace returns a JSON error envelope."""
+    ws_dir = tmp_path / "unreadable-ws"
+    ws_dir.mkdir()
+    monkeypatch.chdir(ws_dir)
+
+    real_is_file = Path.is_file
+
+    def raising_is_file(self: Path) -> bool:
+        if self.name == ".learning-workspace":
+            raise PermissionError("Permission denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", raising_is_file)
+
+    exit_code = cli.main(
+        ["status", "--json", "--socket-path", str(tmp_path / "unused.sock")]
+    )
+
+    assert exit_code in {4, 11}
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == (
+        "UNREGISTERED_WORKSPACE_MARKER" if exit_code == 4 else "MISSING_OR_LOCKED"
+    )
+
+
+@pytest.mark.parametrize("bad_version", [2, "1"])
+def test_validate_rejects_unsupported_rubric_schema_version(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_version: Any,
+) -> None:
+    """Verify CR-18: unsupported rubric schema_version returns exit 3 and error envelope."""
+    q_path = _write_json(tmp_path / "q.json", _make_questionnaire(["obj-1"]))
+    bad_rubric = _make_rubric("obj-1")
+    bad_rubric["schema_version"] = bad_version
+    r_path = _write_json(tmp_path / "r.json", bad_rubric)
+
+    exit_code = cli.main(
+        [
+            "validate",
+            "--questionnaire",
+            str(q_path),
+            "--rubric",
+            str(r_path),
+            "--json",
+        ]
+    )
+
+    assert exit_code == 3
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "UNSUPPORTED_SCHEMA_VERSION"
+
+
+@pytest.mark.parametrize("case", ["extra_field", "missing_criteria", "invalid_failure_mode"])
+def test_validate_rejects_invalid_rubric_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """Verify CR-18: invalid rubric fields return exit 2 and VALIDATION_ERROR envelope."""
+    q_path = _write_json(tmp_path / "q.json", _make_questionnaire(["obj-1"]))
+    bad_rubric = _make_rubric("obj-1")
+    if case == "extra_field":
+        bad_rubric["unexpected"] = True
+    elif case == "missing_criteria":
+        bad_rubric.pop("criteria")
+    else:
+        bad_rubric["criteria"][0]["failure_modes"] = ["NOT_A_MODE"]
+    r_path = _write_json(tmp_path / "r.json", bad_rubric)
+
+    exit_code = cli.main(
+        [
+            "validate",
+            "--questionnaire",
+            str(q_path),
+            "--rubric",
+            str(r_path),
+            "--json",
+        ]
+    )
+
+    assert exit_code == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "VALIDATION_ERROR"

@@ -7,15 +7,15 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn
 
 from pydantic import ValidationError
 
 from live_quiz.ipc.client import send_request
 from live_quiz.ipc.errors import IpcDomainError
-from live_quiz.schemas.base import SUPPORTED_SCHEMA_VERSION, UnsupportedSchemaVersionError
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
     CliError,
@@ -27,10 +27,10 @@ from live_quiz.schemas.cli_contracts import (
     validate_workspace_marker,
 )
 from live_quiz.schemas.contracts import (
-    Rubric,
     audit_fingerprint,
     validate_pair,
     validate_questionnaire,
+    validate_rubric,
 )
 
 MARKER_FILENAME = ".learning-workspace"
@@ -101,11 +101,19 @@ def _load_json_file(
 
 def _find_workspace_marker(start_dir: Path) -> Path | None:
     """Walk start_dir and its ancestors for .learning-workspace (never falls back to .git)."""
-    current = start_dir.resolve()
-    for directory in (current, *current.parents):
-        candidate = directory / MARKER_FILENAME
-        if candidate.is_file():
-            return candidate
+    inspected = start_dir
+    try:
+        current = start_dir.resolve()
+        for directory in (current, *current.parents):
+            candidate = directory / MARKER_FILENAME
+            inspected = candidate
+            if candidate.is_file():
+                return candidate
+    except OSError as exc:
+        raise IpcDomainError(
+            "UNREGISTERED_WORKSPACE_MARKER",
+            f"Cannot inspect workspace marker '{inspected}': {exc}",
+        ) from exc
     return None
 
 
@@ -175,17 +183,10 @@ def _handle_validate(args: argparse.Namespace, _socket_path: Path) -> dict[str, 
     rubric_validated = False
     if args.rubric is not None:
         raw_r = _load_json_file(args.rubric, label="rubric")
-        if isinstance(raw_r, Mapping):
-            rubric_mapping = cast(Mapping[str, Any], raw_r)
-            version: Any = rubric_mapping.get("schema_version")
-            if type(version) is not int or version != SUPPORTED_SCHEMA_VERSION:
-                raise IpcDomainError(
-                    "UNSUPPORTED_SCHEMA_VERSION",
-                    f"UNSUPPORTED_SCHEMA_VERSION: expected {SUPPORTED_SCHEMA_VERSION}, "
-                    f"got {version!r}",
-                )
         try:
-            rubric = Rubric.model_validate(raw_r)
+            rubric = validate_rubric(raw_r)
+        except UnsupportedSchemaVersionError as exc:
+            raise IpcDomainError("UNSUPPORTED_SCHEMA_VERSION", str(exc)) from exc
         except ValidationError as exc:
             raise IpcDomainError("VALIDATION_ERROR", str(exc)) from exc
         try:
@@ -207,7 +208,7 @@ def _handle_init(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
     cwd = Path.cwd().resolve()
     marker_path = cwd / MARKER_FILENAME
     existing_workspace_id: str | None = None
-    marker_existed = marker_path.exists()
+    marker_existed = os.path.lexists(marker_path)
 
     if marker_existed:
         existing_workspace_id = _load_workspace_marker(marker_path).workspace_id
@@ -319,11 +320,78 @@ def _handle_assessment_list(args: argparse.Namespace, socket_path: Path) -> dict
 _Handler = Callable[[argparse.Namespace, Path], dict[str, Any]]
 
 
+class _CliArgumentError(Exception):
+    """Internal error raised by _JsonAwareArgumentParser instead of exiting directly."""
+
+    def __init__(self, message: str, *, prog: str, usage: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.prog = prog
+        self.usage = usage
+
+
+class _JsonAwareArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises _CliArgumentError so main() can emit JSON error envelopes."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _CliArgumentError(message, prog=self.prog, usage=self.format_usage())
+
+
+def _wants_json_output(argv: Sequence[str]) -> bool:
+    """Return True if --json appears in argv before an end-of-options '--' marker."""
+    for token in argv:
+        if token == "--":
+            return False
+        if token == "--json":
+            return True
+    return False
+
+
+def _infer_command_name(argv: Sequence[str]) -> str:
+    """Infer the command name best-effort from raw argv for argparse error envelopes."""
+    positionals: list[str] = []
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            break
+        if token == "--socket-path":
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        positionals.append(token)
+        if len(positionals) >= 2:
+            break
+    if not positionals:
+        return "cli"
+    first = positionals[0]
+    if first in {"init", "status", "validate", "observe"}:
+        return first
+    if (
+        first == "catalog"
+        and len(positionals) >= 2
+        and positionals[1] in {"search", "add-competency", "add-objective"}
+    ):
+        return f"catalog {positionals[1]}"
+    if (
+        first == "assessment"
+        and len(positionals) >= 2
+        and positionals[1] in {"register", "list"}
+    ):
+        return f"assessment {positionals[1]}"
+    if first in {"catalog", "assessment"}:
+        return first
+    return "cli"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser for ``learningctl`` with global options in any position."""
     # Why: default=argparse.SUPPRESS prevents a subparser's default from clobbering
     # --json or --socket-path supplied before the subcommand name.
-    common = argparse.ArgumentParser(add_help=False)
+    common = _JsonAwareArgumentParser(add_help=False)
     common.add_argument(
         "--json",
         dest="json_output",
@@ -339,12 +407,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Override the lmsd AF_UNIX socket path (env: {_SOCKET_ENV_VAR}).",
     )
 
-    parser = argparse.ArgumentParser(
+    parser = _JsonAwareArgumentParser(
         prog="learningctl",
         description="CLI client for the unified local LMS daemon (lmsd).",
         parents=[common],
     )
-    subparsers = parser.add_subparsers(dest="command_group")
+    subparsers = parser.add_subparsers(
+        dest="command_group",
+        parser_class=_JsonAwareArgumentParser,
+    )
 
     init_parser = subparsers.add_parser(
         "init",
@@ -395,7 +466,11 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Manage the global curriculum catalog.",
     )
-    catalog_sub = catalog_parser.add_subparsers(dest="catalog_command", required=True)
+    catalog_sub = catalog_parser.add_subparsers(
+        dest="catalog_command",
+        required=True,
+        parser_class=_JsonAwareArgumentParser,
+    )
 
     search_parser = catalog_sub.add_parser(
         "search",
@@ -460,7 +535,11 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Register and list immutable assessments.",
     )
-    assessment_sub = assessment_parser.add_subparsers(dest="assessment_command", required=True)
+    assessment_sub = assessment_parser.add_subparsers(
+        dest="assessment_command",
+        required=True,
+        parser_class=_JsonAwareArgumentParser,
+    )
 
     register_parser = assessment_sub.add_parser(
         "register",
@@ -501,9 +580,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entrypoint for ``learningctl``."""
+    argv_list = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(argv_list)
+    except _CliArgumentError as exc:
+        if _wants_json_output(argv_list):
+            return _emit_error(
+                _infer_command_name(argv_list),
+                "VALIDATION_ERROR",
+                exc.message,
+                as_json=True,
+            )
+        print(exc.usage, end="", file=sys.stderr)
+        print(f"{exc.prog}: error: {exc.message}", file=sys.stderr)
+        return 2
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
 
