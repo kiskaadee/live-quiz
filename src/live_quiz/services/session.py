@@ -20,7 +20,12 @@ from live_quiz.schemas.contracts import (
     TextQuestion,
     validate_questionnaire,
 )
-from live_quiz.services._common import new_id, utc_now_iso, write_transaction
+from live_quiz.services._common import (
+    new_id,
+    utc_now_iso,
+    validate_stored,
+    write_transaction,
+)
 from live_quiz.store import queries
 
 _NS_PER_SECOND = 1_000_000_000
@@ -92,13 +97,14 @@ def _validate_and_serialize_response_payload(question: Question, payload: Any) -
 
     try:
         payload_json = json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        payload_bytes = payload_json.encode("utf-8")
     except (ValueError, TypeError) as exc:
         raise IpcDomainError(
             "VALIDATION_ERROR",
             f"Response payload for question '{question.id}' is not valid JSON",
         ) from exc
 
-    if len(payload_json.encode("utf-8")) > MAX_RESPONSE_PAYLOAD_BYTES:
+    if len(payload_bytes) > MAX_RESPONSE_PAYLOAD_BYTES:
         raise IpcDomainError(
             "VALIDATION_ERROR",
             f"Response payload for question '{question.id}' exceeds "
@@ -183,7 +189,11 @@ class SessionService:
         assessment = queries.get_assessment_by_id(self._conn, assessment_id)
         if assessment is None:
             raise IpcDomainError("NOT_FOUND", f"Assessment '{assessment_id}' not found")
-        return validate_questionnaire(json.loads(assessment["questionnaire_json"]))
+        return validate_stored(
+            assessment["questionnaire_json"],
+            validate_questionnaire,
+            label="questionnaire",
+        )
 
     def _require_attempt(self, attempt_id: str) -> dict[str, Any]:
         attempt = queries.get_attempt_by_id(self._conn, attempt_id)
@@ -309,7 +319,11 @@ class SessionService:
                 f"Assessment '{assessment_id}' not found in workspace '{workspace_id}'",
             )
 
-        questionnaire = validate_questionnaire(json.loads(assessment["questionnaire_json"]))
+        questionnaire = validate_stored(
+            assessment["questionnaire_json"],
+            validate_questionnaire,
+            label="questionnaire",
+        )
         if questionnaire.timing.mode == "timed":
             if questionnaire.timing.time_limit_seconds is None:
                 raise IpcDomainError("VALIDATION_ERROR", "Timed assessment lacks time limit")

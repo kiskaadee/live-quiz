@@ -1249,3 +1249,61 @@ def test_draft_autosave_cannot_downgrade_submitted_response_but_submit_can_updat
     updated = svc.submit_response(attempt_id, "q1", "revised answer")
     assert updated["response_status"] == "SUBMITTED"
     assert _get_responses(db_conn, attempt_id)["q1"] == ("SUBMITTED", "revised answer")
+
+
+@pytest.mark.parametrize(
+    "corrupt_json",
+    ["{not-json", '{"schema_version": 2}', '{"schema_version": 1}'],
+)
+@pytest.mark.parametrize("operation", ["start", "autosave_response", "submit_response"])
+def test_corrupt_stored_questionnaire_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    corrupt_json: str,
+    operation: str,
+) -> None:
+    """CR-24: Corrupt assessments.questionnaire_json maps to CORRUPT (exit 12)."""
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id: str | None = None
+    if operation != "start":
+        attempt_id = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+
+    db_conn.execute(
+        "UPDATE assessments SET questionnaire_json = ? WHERE assessment_id = ?",
+        (corrupt_json, world["untimed_asmt"]),
+    )
+    db_conn.commit()
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        if operation == "start":
+            svc.start(world["untimed_asmt"], world["ws_beta"])
+        elif operation == "autosave_response":
+            assert attempt_id is not None
+            svc.autosave_response(attempt_id, "q1", "draft")
+        else:
+            assert attempt_id is not None
+            svc.submit_response(attempt_id, "q1", "final")
+
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+@pytest.mark.parametrize("method_name", ["autosave_response", "submit_response"])
+def test_response_payload_rejects_lone_utf16_surrogate(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    method_name: str,
+) -> None:
+    """CR-26: Lone UTF-16 surrogates fail with VALIDATION_ERROR (exit 2), not UnicodeEncodeError."""
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+
+    action = getattr(svc, method_name)
+    with pytest.raises(IpcDomainError) as exc_info:
+        action(attempt_id, "q1", "bad\ud800surrogate")
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert _get_responses(db_conn, attempt_id)["q1"] == ("UNANSWERED", None)

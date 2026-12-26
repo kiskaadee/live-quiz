@@ -1015,7 +1015,6 @@ def test_core_service_forwards_http_and_timing_kwargs(
         clock=lambda: FIXED_TIME,
         http_host="::1",
         http_port=8765,
-        checkpoint_interval_ms=250,
         monotonic_clock=mono,
     )
     ws_id, _, asmt_id = _setup_registered_assessment(svc)
@@ -1232,3 +1231,36 @@ def test_dispatch_unknown_method_raises_validation_error(service: CoreService) -
         service.dispatch(_make_request("unknown.method"))
 
     assert exc_info.value.code == "VALIDATION_ERROR"
+
+
+def test_write_transaction_rejects_nested_transaction(db_conn: sqlite3.Connection) -> None:
+    """CR-33: Nested write_transaction fails loudly without altering caller-owned transaction."""
+    from live_quiz.services._common import write_transaction
+
+    db_conn.execute("BEGIN")
+    db_conn.execute(
+        "INSERT INTO workspaces (workspace_id, root_path, label, created_at) VALUES (?, ?, ?, ?)",
+        ("ws-outer", "/tmp/ws-outer", "Outer", FIXED_TIME),
+    )
+    assert db_conn.in_transaction is True
+
+    with (
+        pytest.raises(RuntimeError, match="Nested write_transaction is not supported"),
+        write_transaction(db_conn),
+    ):
+        pytest.fail("Nested write_transaction body must not execute")
+
+    assert db_conn.in_transaction is True
+    row = db_conn.execute(
+        "SELECT workspace_id FROM workspaces WHERE workspace_id = ?",
+        ("ws-outer",),
+    ).fetchone()
+    assert row is not None and row[0] == "ws-outer"
+
+    db_conn.rollback()
+    assert db_conn.in_transaction is False
+    row_after = db_conn.execute(
+        "SELECT workspace_id FROM workspaces WHERE workspace_id = ?",
+        ("ws-outer",),
+    ).fetchone()
+    assert row_after is None

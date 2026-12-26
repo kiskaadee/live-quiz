@@ -139,14 +139,27 @@ def _load_json_file(
     label: str,
     error_code: CliErrorCode = "VALIDATION_ERROR",
 ) -> Any:
-    """Read and parse a UTF-8 JSON file, raising IpcDomainError on I/O or decode failure."""
+    """Read bounded UTF-8 strict JSON from a file, raising IpcDomainError on failure."""
     try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        with path.open("rb") as handle:
+            raw_bytes = handle.read(MAX_FRAME_BYTES + 1)
+    except OSError as exc:
         raise IpcDomainError(error_code, f"Failed to read {label} '{path}': {exc}") from exc
+    if len(raw_bytes) > MAX_FRAME_BYTES:
+        raise IpcDomainError(
+            error_code,
+            f"{label} '{path}' exceeds maximum size of {MAX_FRAME_BYTES} bytes",
+        )
     try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IpcDomainError(
+            error_code,
+            f"Failed to decode {label} '{path}' as UTF-8: {exc}",
+        ) from exc
+    try:
+        return json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise IpcDomainError(error_code, f"Invalid JSON in {label} '{path}': {exc}") from exc
 
 

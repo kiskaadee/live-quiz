@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from typing import Any, TypeVar
 from uuid import uuid4
+
+from pydantic import ValidationError
+
+from live_quiz.ipc.errors import IpcDomainError
+from live_quiz.schemas.base import UnsupportedSchemaVersionError
+
+_T = TypeVar("_T")
 
 
 def utc_now_iso() -> str:
@@ -37,3 +46,20 @@ def write_transaction(conn: sqlite3.Connection) -> Generator[None]:
         raise
     else:
         conn.commit()
+
+
+def decode_stored_json(raw_json: str, *, label: str) -> Any:
+    """Decode persisted JSON, mapping decode errors to CORRUPT."""
+    try:
+        return json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc
+
+
+def validate_stored(raw_json: str, validator: Callable[[Any], _T], *, label: str) -> _T:
+    """Decode and validate a persisted JSON contract, mapping failures to CORRUPT."""
+    decoded = decode_stored_json(raw_json, label=label)
+    try:
+        return validator(decoded)
+    except (ValidationError, UnsupportedSchemaVersionError) as exc:
+        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc

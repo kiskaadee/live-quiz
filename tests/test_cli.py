@@ -1807,3 +1807,68 @@ def test_validate_rejects_invalid_rubric_fields(
     assert envelope.cli_schema_version == 1
     assert envelope.ok is False
     assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_evaluate_submit_file_rejects_non_standard_json_constants(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    constant: str,
+) -> None:
+    """CR-25: evaluate submit --evaluation <file> rejects NaN/Infinity with VALIDATION_ERROR."""
+    socket_path = tmp_path / "unused.sock"
+    eval_path = tmp_path / "eval.json"
+    eval_path.write_text(f'{{"score": {constant}}}', encoding="utf-8")
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            str(eval_path),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_evaluate_submit_file_rejects_oversized_payload(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CR-25: evaluate submit --evaluation <file> rejects files > MAX_FRAME_BYTES locally."""
+    socket_path = tmp_path / "unused.sock"
+    eval_path = tmp_path / "oversized.json"
+    with eval_path.open("wb") as handle:
+        handle.write(b'{"data": "')
+        handle.write(b"a" * MAX_FRAME_BYTES)
+        handle.write(b'"}')
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            "att_any",
+            "--evaluation",
+            str(eval_path),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "evaluate submit"
+    assert envelope.error.code == "VALIDATION_ERROR"

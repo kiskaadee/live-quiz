@@ -141,7 +141,6 @@ class LmsdDaemon:
                 conn,
                 http_host=self.config.http_host,
                 http_port=self.config.http_port,
-                checkpoint_interval_ms=self.config.checkpoint_interval_ms,
             )
             server = IpcServer(self.config.socket_path, service.dispatch)
             await server.start()

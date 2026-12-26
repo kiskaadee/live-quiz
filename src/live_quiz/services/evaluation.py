@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -20,13 +20,18 @@ from live_quiz.schemas.contracts import (
     validate_questionnaire,
     validate_rubric,
 )
-from live_quiz.services._common import new_id, utc_now_iso, write_transaction
+from live_quiz.services._common import (
+    decode_stored_json,
+    new_id,
+    utc_now_iso,
+    validate_stored,
+    write_transaction,
+)
 from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
 _NON_TERMINAL_STATUSES = frozenset({"ACTIVE", "PAUSED"})
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "CLOSED_EARLY", "TIMED_OUT"})
-_T = TypeVar("_T")
 
 
 def _parse_evaluation(raw_evaluation: Any) -> Evaluation:
@@ -39,30 +44,13 @@ def _parse_evaluation(raw_evaluation: Any) -> Evaluation:
         raise IpcDomainError("VALIDATION_ERROR", str(exc)) from exc
 
 
-def _decode_stored_json(raw_json: str, *, label: str) -> Any:
-    """Decode persisted JSON, mapping decode errors to CORRUPT."""
-    try:
-        return json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc
-
-
-def _validate_stored(raw_json: str, validator: Callable[[Any], _T], *, label: str) -> _T:
-    """Decode and validate a persisted JSON contract, mapping failures to CORRUPT."""
-    decoded = _decode_stored_json(raw_json, label=label)
-    try:
-        return validator(decoded)
-    except (ValidationError, UnsupportedSchemaVersionError) as exc:
-        raise IpcDomainError("CORRUPT", f"Stored {label} is corrupt: {exc}") from exc
-
-
 def _resolve_existing_evaluation(
     existing: dict[str, Any],
     evaluation: Evaluation,
     attempt_id: str,
 ) -> dict[str, Any]:
     """Return idempotent metadata if stored evaluation matches, else raise conflict."""
-    existing_eval = _validate_stored(
+    existing_eval = validate_stored(
         existing["evaluation_json"],
         validate_evaluation,
         label="evaluation",
@@ -182,12 +170,12 @@ class EvaluationService:
             )
 
         assessment = self._require_assessment(attempt["assessment_id"])
-        questionnaire = _validate_stored(
+        questionnaire = validate_stored(
             assessment["questionnaire_json"],
             validate_questionnaire,
             label="questionnaire",
         )
-        rubric = _validate_stored(
+        rubric = validate_stored(
             assessment["rubric_json"],
             validate_rubric,
             label="rubric",
@@ -215,7 +203,7 @@ class EvaluationService:
                         "objectives": list(question.objectives),
                         "response_status": row["response_status"],
                         "payload": (
-                            _decode_stored_json(
+                            decode_stored_json(
                                 raw_payload,
                                 label=f"response payload for '{question.id}'",
                             )
@@ -259,7 +247,7 @@ class EvaluationService:
             )
 
         assessment = self._require_assessment(attempt["assessment_id"])
-        rubric = _validate_stored(
+        rubric = validate_stored(
             assessment["rubric_json"],
             validate_rubric,
             label="rubric",
@@ -297,7 +285,7 @@ class EvaluationService:
                 }
         except sqlite3.IntegrityError as exc:
             err = str(exc).lower()
-            if "evaluations.attempt_id" in err or "unique" in err:
+            if "evaluations.attempt_id" in err:
                 existing = queries.get_evaluation_by_attempt_id(self._conn, attempt_id)
                 if existing is not None:
                     return _resolve_existing_evaluation(existing, evaluation, attempt_id)

@@ -100,7 +100,6 @@ class CoreService:
         clock: Callable[[], str] | None = None,
         http_host: str = "127.0.0.1",
         http_port: int = 0,
-        checkpoint_interval_ms: int = 1000,
         monotonic_clock: Callable[[], int] | None = None,
     ) -> None:
         self._conn = conn
