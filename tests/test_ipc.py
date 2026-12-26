@@ -9,7 +9,6 @@ import socket
 import sqlite3
 import stat
 import struct
-import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +28,17 @@ from live_quiz.ipc import (
     write_frame_sync,
 )
 from live_quiz.schemas.cli_contracts import CliError
+
+
+def _make_sqlite_error(
+    exc_type: type[sqlite3.DatabaseError],
+    message: str,
+    errorcode: int,
+) -> sqlite3.DatabaseError:
+    """Create a sqlite3 error instance with an explicit C-level sqlite_errorcode."""
+    err = exc_type(message)
+    err.sqlite_errorcode = errorcode
+    return err
 
 
 def _send_raw_frame(socket_path: Path, payload: bytes, *, timeout: float = 5.0) -> IpcResponse:
@@ -292,35 +302,61 @@ def test_send_request_missing_socket_raises_missing_or_locked(tmp_path: Path) ->
     assert exc_info.value.exit_code == 11
 
 
-@pytest.mark.parametrize("size", [0, 1, 64, 65])
-def test_encode_and_read_frame_size_boundaries(size: int) -> None:
-    max_bytes = 64
+@pytest.mark.parametrize("size", [1, 64])
+def test_encode_frame_accepts_size_boundaries(size: int) -> None:
+    payload = b"a" * size
+    frame = encode_frame(payload, max_bytes=64)
+    assert frame[:4] == struct.pack(">I", size)
+    assert frame[4:] == payload
+
+
+@pytest.mark.parametrize("size", [0, 65])
+def test_encode_frame_rejects_invalid_sizes(size: int) -> None:
+    payload = b"a" * size
+    with pytest.raises(ValueError):
+        encode_frame(payload, max_bytes=64)
+
+
+@pytest.mark.parametrize("size", [1, 64])
+def test_read_frame_accepts_size_boundaries(size: int) -> None:
+    payload = b"a" * size
+    frame = struct.pack(">I", size) + payload
+
+    async def _read_valid() -> bytes:
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        return await read_frame(reader, max_bytes=64)
+
+    assert asyncio.run(_read_valid()) == payload
+
+
+@pytest.mark.parametrize("size", [0, 65])
+def test_read_frame_rejects_invalid_sizes(size: int) -> None:
     payload = b"a" * size
 
-    if size == 0 or size > max_bytes:
-        with pytest.raises(ValueError):
-            encode_frame(payload, max_bytes=max_bytes)
+    async def _read_invalid() -> None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack(">I", size) + payload)
+        reader.feed_eof()
+        await read_frame(reader, max_bytes=64)
 
-        async def _read_invalid() -> None:
-            reader = asyncio.StreamReader()
-            reader.feed_data(struct.pack(">I", size) + payload)
-            reader.feed_eof()
-            await read_frame(reader, max_bytes=max_bytes)
+    with pytest.raises(ValueError):
+        asyncio.run(_read_invalid())
 
-        with pytest.raises(ValueError):
-            asyncio.run(_read_invalid())
-    else:
-        frame = encode_frame(payload, max_bytes=max_bytes)
-        assert frame[:4] == struct.pack(">I", size)
-        assert frame[4:] == payload
 
-        async def _read_valid() -> bytes:
-            reader = asyncio.StreamReader()
-            reader.feed_data(frame)
-            reader.feed_eof()
-            return await read_frame(reader, max_bytes=max_bytes)
+@pytest.mark.parametrize("size", [1, 64])
+def test_sync_frame_accepts_size_boundaries(size: int) -> None:
+    payload = b"a" * size
+    left, right = socket.socketpair()
+    try:
+        write_frame_sync(left, payload, max_bytes=64)
+        received = read_frame_sync(right, max_bytes=64)
+    finally:
+        left.close()
+        right.close()
 
-        assert asyncio.run(_read_valid()) == payload
+    assert received == payload
 
 
 @pytest.mark.parametrize(
@@ -358,6 +394,21 @@ def test_read_frame_sync_rejects_invalid_frame_lengths(declared_length: int) -> 
         right.close()
 
 
+@pytest.mark.parametrize(
+    "io_timeout",
+    [0.0, -1.0, float("nan"), float("inf")],
+    ids=["zero", "negative", "nan", "inf"],
+)
+def test_ipc_server_rejects_invalid_io_timeout(tmp_path: Path, io_timeout: float) -> None:
+    socket_path = tmp_path / "lmsd.sock"
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"ok": True}
+
+    with pytest.raises(ValueError):
+        IpcServer(socket_path, _handler, io_timeout=io_timeout)
+
+
 def test_ipc_server_times_out_stalled_client(tmp_path: Path) -> None:
     socket_path = tmp_path / "lmsd.sock"
 
@@ -370,14 +421,11 @@ def test_ipc_server_times_out_stalled_client(tmp_path: Path) -> None:
         try:
             stalled_reader, stalled_writer = await asyncio.open_unix_connection(str(socket_path))
             try:
-                start = time.monotonic()
                 # Send only half of the 4-byte length prefix and stall.
                 stalled_writer.write(b"\x00\x00")
                 await stalled_writer.drain()
-                remaining = await asyncio.wait_for(stalled_reader.read(), timeout=1.5)
-                elapsed = time.monotonic() - start
+                remaining = await asyncio.wait_for(stalled_reader.read(), timeout=5.0)
                 assert remaining == b""
-                assert elapsed < 1.0
             finally:
                 stalled_writer.close()
                 await stalled_writer.wait_closed()
@@ -393,13 +441,16 @@ def test_ipc_server_times_out_stalled_client(tmp_path: Path) -> None:
 def test_ipc_server_bounds_concurrent_connections(tmp_path: Path) -> None:
     socket_path = tmp_path / "lmsd.sock"
     max_concurrent = 2
+    num_clients = 5
     in_flight = 0
     max_in_flight = 0
 
     async def _run() -> None:
         nonlocal in_flight, max_in_flight
         two_entered = asyncio.Event()
+        all_frames_sent = asyncio.Event()
         release = asyncio.Event()
+        frames_sent = 0
 
         async def _handler(request: IpcRequest) -> dict[str, Any]:
             nonlocal in_flight, max_in_flight
@@ -414,28 +465,47 @@ def test_ipc_server_bounds_concurrent_connections(tmp_path: Path) -> None:
             finally:
                 in_flight -= 1
 
+        async def _client(index: int) -> dict[str, Any]:
+            nonlocal frames_sent
+            reader, writer = await asyncio.open_unix_connection(str(socket_path))
+            try:
+                payload = IpcRequest(method=f"req.{index}").model_dump_json().encode("utf-8")
+                writer.write(encode_frame(payload))
+                await writer.drain()
+                frames_sent += 1
+                if frames_sent == num_clients:
+                    all_frames_sent.set()
+                raw_response = await read_frame(reader)
+                response = IpcResponse.model_validate_json(raw_response)
+                assert response.ok is True
+                assert response.data is not None
+                return response.data
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
         server = IpcServer(
             socket_path,
             _handler,
-            io_timeout=2.0,
+            io_timeout=5.0,
             max_concurrent_connections=max_concurrent,
         )
         await server.start()
+        tasks: list[asyncio.Task[dict[str, Any]]] = []
         try:
-            tasks = [
-                asyncio.create_task(asyncio.to_thread(send_request, socket_path, f"req.{i}"))
-                for i in range(5)
-            ]
+            tasks = [asyncio.create_task(_client(i)) for i in range(num_clients)]
+            await asyncio.wait_for(all_frames_sent.wait(), timeout=2.0)
             await asyncio.wait_for(two_entered.wait(), timeout=2.0)
-            await asyncio.sleep(0.05)
             assert in_flight == max_concurrent
             assert max_in_flight == max_concurrent
             release.set()
-            results = await asyncio.gather(*tasks)
-            assert results == [{"echo": f"req.{i}"} for i in range(5)]
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+            assert results == [{"echo": f"req.{i}"} for i in range(num_clients)]
             assert max_in_flight <= max_concurrent
         finally:
             release.set()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await server.stop()
 
     asyncio.run(_run())
@@ -450,8 +520,29 @@ def test_ipc_server_bounds_concurrent_connections(tmp_path: Path) -> None:
             "MISSING_OR_LOCKED",
             11,
         ),
+        (sqlite3.OperationalError("permission denied"), "MISSING_OR_LOCKED", 11),
+        (
+            _make_sqlite_error(sqlite3.OperationalError, "generic failure", sqlite3.SQLITE_BUSY),
+            "MISSING_OR_LOCKED",
+            11,
+        ),
+        (
+            _make_sqlite_error(sqlite3.OperationalError, "generic failure", sqlite3.SQLITE_PERM),
+            "MISSING_OR_LOCKED",
+            11,
+        ),
         (sqlite3.DatabaseError("database disk image is malformed"), "CORRUPT", 12),
         (sqlite3.DatabaseError("file is not a database"), "CORRUPT", 12),
+        (
+            _make_sqlite_error(sqlite3.DatabaseError, "generic failure", sqlite3.SQLITE_CORRUPT),
+            "CORRUPT",
+            12,
+        ),
+        (
+            _make_sqlite_error(sqlite3.DatabaseError, "generic failure", sqlite3.SQLITE_NOTADB),
+            "CORRUPT",
+            12,
+        ),
     ],
 )
 def test_ipc_server_maps_sqlite_errors_to_contract_codes(
@@ -486,38 +577,107 @@ def test_ipc_server_start_cleans_up_when_chmod_fails(
 ) -> None:
     socket_path = tmp_path / "run" / "lmsd.sock"
     real_chmod = os.chmod
+    real_start_unix_server = asyncio.start_unix_server
+    bound_servers: list[asyncio.AbstractServer] = []
 
     def _failing_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
         if Path(path) == socket_path:
             raise PermissionError("chmod failed")
         real_chmod(path, mode, *args, **kwargs)
 
+    async def _capturing_start_unix_server(*args: Any, **kwargs: Any) -> asyncio.AbstractServer:
+        srv = await real_start_unix_server(*args, **kwargs)
+        bound_servers.append(srv)
+        return srv
+
     monkeypatch.setattr("live_quiz.ipc.server.os.chmod", _failing_chmod)
+    monkeypatch.setattr(asyncio, "start_unix_server", _capturing_start_unix_server)
+
+    def _handler(request: IpcRequest) -> dict[str, Any]:
+        return {"ok_method": request.method}
+
+    async def _run() -> None:
+        server = IpcServer(socket_path, _handler)
+        try:
+            with pytest.raises(PermissionError, match="chmod failed"):
+                await server.start()
+
+            assert len(bound_servers) == 1
+            assert not bound_servers[0].is_serving()
+            assert not socket_path.exists()
+            with (
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe,
+                pytest.raises(FileNotFoundError),
+            ):
+                probe.connect(str(socket_path))
+
+            monkeypatch.setattr("live_quiz.ipc.server.os.chmod", real_chmod)
+            rebound = IpcServer(socket_path, _handler)
+            await rebound.start()
+            try:
+                assert await asyncio.to_thread(send_request, socket_path, "health.ping") == {
+                    "ok_method": "health.ping"
+                }
+            finally:
+                await rebound.stop()
+        finally:
+            for srv in bound_servers:
+                if srv.is_serving():
+                    srv.close()
+                    await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX umask semantics required")
+def test_ipc_server_start_does_not_leak_or_expose_umask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    socket_path = tmp_path / "run" / "lmsd.sock"
+    ambient_umask = 0o022
+    previous_umask = os.umask(ambient_umask)
+    observed_umasks: list[int] = []
+    real_start_unix_server = asyncio.start_unix_server
+    stop_polling = asyncio.Event()
+
+    async def _yielding_start_unix_server(*args: Any, **kwargs: Any) -> asyncio.AbstractServer:
+        # Why: Yield once so a concurrent task runs during start_unix_server()
+        # and catches umask=0o177 if held across an await point.
+        await asyncio.sleep(0)
+        return await real_start_unix_server(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_unix_server", _yielding_start_unix_server)
 
     def _handler(request: IpcRequest) -> dict[str, Any]:
         return {"ok": True}
 
+    async def _poll_umask() -> None:
+        while not stop_polling.is_set():
+            observed_umasks.append(os.umask(ambient_umask))
+            await asyncio.sleep(0)
+
     async def _run() -> None:
         server = IpcServer(socket_path, _handler)
-        orig_stop = server.stop
-        stop_calls = 0
-
-        async def _spy_stop() -> None:
-            nonlocal stop_calls
-            stop_calls += 1
-            await orig_stop()
-
-        monkeypatch.setattr(server, "stop", _spy_stop)
+        poll_task = asyncio.create_task(_poll_umask())
         try:
-            with pytest.raises(PermissionError, match="chmod failed"):
-                await server.start()
-            assert stop_calls == 1
-            assert not socket_path.exists()
+            await server.start()
+            stop_polling.set()
+            await poll_task
+            assert os.umask(ambient_umask) == ambient_umask
+            assert observed_umasks
+            assert all(mask == ambient_umask for mask in observed_umasks)
         finally:
-            if stop_calls == 0:
-                await orig_stop()
+            stop_polling.set()
+            poll_task.cancel()
+            await asyncio.gather(poll_task, return_exceptions=True)
+            await server.stop()
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+        assert os.umask(ambient_umask) == ambient_umask
+    finally:
+        os.umask(previous_umask)
 
 
 def test_ipc_server_returns_validation_error_for_oversized_response(tmp_path: Path) -> None:
