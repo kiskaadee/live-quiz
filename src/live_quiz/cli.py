@@ -323,6 +323,85 @@ def _handle_assessment_list(args: argparse.Namespace, socket_path: Path) -> dict
     )
 
 
+def _handle_session_start(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Start a new quiz session attempt for an assessment in the active workspace."""
+    workspace_id = _require_workspace_id(Path.cwd())
+    return send_request(
+        socket_path,
+        "session.start",
+        {
+            "workspace_id": workspace_id,
+            "assessment_id": args.assessment_id,
+        },
+    )
+
+
+def _handle_session_resume(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Resume a paused quiz session attempt."""
+    return send_request(
+        socket_path,
+        "session.resume",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_session_pause(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Pause the active quiz session attempt."""
+    return send_request(
+        socket_path,
+        "session.pause",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_session_close_early(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Close an active or paused quiz session attempt early."""
+    return send_request(
+        socket_path,
+        "session.close_early",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_evaluate_fetch(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Fetch the rubric and attempt payload for a terminal attempt."""
+    return send_request(
+        socket_path,
+        "evaluate.fetch",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_evaluate_submit(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Submit an evaluation JSON payload from a file path or stdin ('-')."""
+    if args.evaluation == "-":
+        try:
+            raw_text = sys.stdin.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Failed to read evaluation from stdin: {exc}",
+            ) from exc
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Invalid JSON in evaluation stdin: {exc}",
+            ) from exc
+    else:
+        payload = _load_json_file(Path(args.evaluation), label="evaluation")
+
+    return send_request(
+        socket_path,
+        "evaluate.submit",
+        {
+            "attempt_id": args.attempt_id,
+            "evaluation": payload,
+        },
+    )
+
+
 _Handler = Callable[[argparse.Namespace, Path], dict[str, Any]]
 
 
@@ -388,7 +467,19 @@ def _infer_command_name(argv: Sequence[str]) -> str:
         and positionals[1] in {"register", "list"}
     ):
         return f"assessment {positionals[1]}"
-    if first in {"catalog", "assessment"}:
+    if (
+        first == "session"
+        and len(positionals) >= 2
+        and positionals[1] in {"start", "resume", "pause", "close-early"}
+    ):
+        return f"session {positionals[1]}"
+    if (
+        first == "evaluate"
+        and len(positionals) >= 2
+        and positionals[1] in {"fetch", "submit"}
+    ):
+        return f"evaluate {positionals[1]}"
+    if first in {"catalog", "assessment", "session", "evaluate"}:
         return first
     return "cli"
 
@@ -580,6 +671,123 @@ def build_parser() -> argparse.ArgumentParser:
         help="List assessments across all workspaces.",
     )
     list_parser.set_defaults(command_name="assessment list", handler=_handle_assessment_list)
+
+    session_parser = subparsers.add_parser(
+        "session",
+        parents=[common],
+        help="Start, resume, pause, and close quiz sessions.",
+    )
+    session_sub = session_parser.add_subparsers(
+        dest="session_command",
+        required=True,
+        parser_class=_JsonAwareArgumentParser,
+    )
+
+    session_start_parser = session_sub.add_parser(
+        "start",
+        parents=[common],
+        help="Start an ACTIVE quiz attempt for an assessment.",
+    )
+    session_start_parser.add_argument(
+        "--assessment-id",
+        required=True,
+        help="Target assessment ID.",
+    )
+    session_start_parser.set_defaults(
+        command_name="session start",
+        handler=_handle_session_start,
+    )
+
+    session_resume_parser = session_sub.add_parser(
+        "resume",
+        parents=[common],
+        help="Resume a PAUSED quiz attempt.",
+    )
+    session_resume_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    session_resume_parser.set_defaults(
+        command_name="session resume",
+        handler=_handle_session_resume,
+    )
+
+    session_pause_parser = session_sub.add_parser(
+        "pause",
+        parents=[common],
+        help="Pause the ACTIVE quiz attempt.",
+    )
+    session_pause_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    session_pause_parser.set_defaults(
+        command_name="session pause",
+        handler=_handle_session_pause,
+    )
+
+    session_close_early_parser = session_sub.add_parser(
+        "close-early",
+        parents=[common],
+        help="Close an ACTIVE or PAUSED quiz attempt early.",
+    )
+    session_close_early_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    session_close_early_parser.set_defaults(
+        command_name="session close-early",
+        handler=_handle_session_close_early,
+    )
+
+    evaluate_parser = subparsers.add_parser(
+        "evaluate",
+        parents=[common],
+        help="Fetch evaluation inputs and submit evaluations.",
+    )
+    evaluate_sub = evaluate_parser.add_subparsers(
+        dest="evaluate_command",
+        required=True,
+        parser_class=_JsonAwareArgumentParser,
+    )
+
+    evaluate_fetch_parser = evaluate_sub.add_parser(
+        "fetch",
+        parents=[common],
+        help="Fetch rubric and attempt payload for a terminal attempt.",
+    )
+    evaluate_fetch_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    evaluate_fetch_parser.set_defaults(
+        command_name="evaluate fetch",
+        handler=_handle_evaluate_fetch,
+    )
+
+    evaluate_submit_parser = evaluate_sub.add_parser(
+        "submit",
+        parents=[common],
+        help="Submit an evaluation JSON payload.",
+    )
+    evaluate_submit_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    evaluate_submit_parser.add_argument(
+        "--evaluation",
+        required=True,
+        help="Path to evaluation JSON file, or '-' to read from stdin.",
+    )
+    evaluate_submit_parser.set_defaults(
+        command_name="evaluate submit",
+        handler=_handle_evaluate_submit,
+    )
 
     return parser
 

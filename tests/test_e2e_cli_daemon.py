@@ -157,6 +157,7 @@ def _run_learningctl(
     *,
     cwd: Path,
     socket_path: Path | None = None,
+    stdin_text: str | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     """Invoke `learningctl` as a subprocess and parse its single JSON stdout envelope."""
     ctl_bin = _resolve_script("learningctl")
@@ -169,6 +170,7 @@ def _run_learningctl(
     completed = subprocess.run(
         cmd,
         cwd=cwd,
+        input=stdin_text,
         capture_output=True,
         text=True,
         timeout=15.0,
@@ -427,6 +429,218 @@ def test_e2e_m1_workspace_to_registration_lifecycle(tmp_path: Path) -> None:
             "observations": 1,
             "assessments": 1,
         }
+
+        stop_rc, _stdout, stop_stderr = daemon.stop()
+        assert stop_rc == 0
+        assert stop_stderr == ""
+        assert not daemon.socket_path.exists()
+
+
+def test_e2e_session_to_evaluation_lifecycle(tmp_path: Path) -> None:
+    """Exercise real lmsd + learningctl subprocesses through session and evaluation lifecycle."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+
+    with _running_lmsd_subprocess(tmp_path) as daemon:
+        rc, init_env, err = _run_learningctl(
+            ["init", "--name", "session-e2e"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == "" and init_env["ok"] is True
+
+        rc, comp_env, err = _run_learningctl(
+            ["catalog", "add-competency", "--title", "Session Isolation"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        competency_id = comp_env["data"]["competency_id"]
+
+        rc, obj_env, err = _run_learningctl(
+            [
+                "catalog",
+                "add-objective",
+                "--title",
+                "Rubric Gate",
+                "--evidence",
+                "Explain why rubrics stay hidden until terminal state.",
+                "--competency-id",
+                competency_id,
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        objective_id = obj_env["data"]["objective_id"]
+
+        q_path, r_path = _write_dogfood_pair(fixtures_dir, objective_id)
+        rc, reg_env, err = _run_learningctl(
+            [
+                "assessment",
+                "register",
+                "--questionnaire",
+                str(q_path),
+                "--rubric",
+                str(r_path),
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assessment_id = reg_env["data"]["assessment_id"]
+
+        rc, start_env, err = _run_learningctl(
+            ["session", "start", "--assessment-id", assessment_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert start_env["command"] == "session start"
+        assert start_env["data"]["status"] == "ACTIVE"
+        attempt_id = start_env["data"]["attempt_id"]
+        first_launch_url = start_env["data"]["launch_url"]
+        assert "/session/bootstrap?token=" in first_launch_url
+
+        rc, blocked_active, err = _run_learningctl(
+            ["evaluate", "fetch", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 7 and err == ""
+        assert blocked_active["ok"] is False
+        assert blocked_active["error"]["code"] == "RUBRIC_ACCESS_BLOCKED"
+
+        rc, pause_env, err = _run_learningctl(
+            ["session", "pause", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert pause_env["data"]["status"] == "PAUSED"
+
+        rc, blocked_paused, err = _run_learningctl(
+            ["evaluate", "fetch", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 7 and err == ""
+        assert blocked_paused["ok"] is False
+        assert blocked_paused["error"]["code"] == "RUBRIC_ACCESS_BLOCKED"
+
+        rc, resume_env, err = _run_learningctl(
+            ["session", "resume", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert resume_env["data"]["status"] == "ACTIVE"
+        assert resume_env["data"]["launch_url"] != first_launch_url
+
+        rc, close_env, err = _run_learningctl(
+            ["session", "close-early", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert close_env["data"]["status"] == "CLOSED_EARLY"
+
+        rc, fetch_env, err = _run_learningctl(
+            ["evaluate", "fetch", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert fetch_env["data"]["attempt"]["attempt_id"] == attempt_id
+        assert fetch_env["data"]["attempt"]["status"] == "CLOSED_EARLY"
+        assert len(fetch_env["data"]["rubric"]["criteria"]) == 2
+
+        criterion_results: list[dict[str, Any]] = [
+            {
+                "criterion_id": "c1",
+                "question_id": "q1",
+                "objective_id": objective_id,
+                "response_status": "UNANSWERED",
+                "attainment": "NO_EVIDENCE",
+                "draft_provenance_disclosed": False,
+                "failure_mode": None,
+                "misconception_hypothesis": None,
+                "confidence": None,
+                "debrief_probes": ["How does learningctl communicate with SQLite?"],
+            },
+            {
+                "criterion_id": "c2",
+                "question_id": "q2",
+                "objective_id": objective_id,
+                "response_status": "UNANSWERED",
+                "attainment": "NO_EVIDENCE",
+                "draft_provenance_disclosed": False,
+                "failure_mode": None,
+                "misconception_hypothesis": None,
+                "confidence": None,
+                "debrief_probes": ["Why must copied workspace markers fail closed?"],
+            },
+        ]
+        evaluation: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "assessment_id": assessment_id,
+            "schema_version": 1,
+            "criterion_results": criterion_results,
+        }
+        eval_path = fixtures_dir / "evaluation.json"
+        eval_path.write_text(json.dumps(evaluation, indent=2), encoding="utf-8")
+
+        rc, submit_env, err = _run_learningctl(
+            [
+                "evaluate",
+                "submit",
+                "--attempt-id",
+                attempt_id,
+                "--evaluation",
+                str(eval_path),
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert submit_env["data"]["attempt_id"] == attempt_id
+        assert submit_env["data"]["idempotent"] is False
+
+        reordered_eval: dict[str, Any] = {
+            **evaluation,
+            "criterion_results": list(reversed(criterion_results)),
+        }
+        rc, retry_env, err = _run_learningctl(
+            ["evaluate", "submit", "--attempt-id", attempt_id, "--evaluation", "-"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+            stdin_text=json.dumps(reordered_eval),
+        )
+        assert rc == 0 and err == ""
+        assert retry_env["data"]["attempt_id"] == attempt_id
+        assert retry_env["data"]["idempotent"] is True
+
+        conflict_eval: dict[str, Any] = {
+            **evaluation,
+            "criterion_results": [
+                {
+                    **criterion_results[0],
+                    "debrief_probes": ["Conflicting probe question."],
+                },
+                criterion_results[1],
+            ],
+        }
+        rc, conflict_env, err = _run_learningctl(
+            ["evaluate", "submit", "--attempt-id", attempt_id, "--evaluation", "-"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+            stdin_text=json.dumps(conflict_eval),
+        )
+        assert rc == 8 and err == ""
+        assert conflict_env["ok"] is False
+        assert conflict_env["error"]["code"] == "CONFLICT_EVALUATION_MISMATCH"
 
         stop_rc, _stdout, stop_stderr = daemon.stop()
         assert stop_rc == 0
