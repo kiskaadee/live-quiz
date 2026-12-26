@@ -101,19 +101,25 @@ def _load_json_file(
 
 def _find_workspace_marker(start_dir: Path) -> Path | None:
     """Walk start_dir and its ancestors for .learning-workspace (never falls back to .git)."""
-    inspected = start_dir
     try:
         current = start_dir.resolve()
-        for directory in (current, *current.parents):
-            candidate = directory / MARKER_FILENAME
-            inspected = candidate
-            if candidate.is_file():
-                return candidate
     except OSError as exc:
         raise IpcDomainError(
             "UNREGISTERED_WORKSPACE_MARKER",
-            f"Cannot inspect workspace marker '{inspected}': {exc}",
+            f"Cannot inspect workspace marker '{start_dir}': {exc}",
         ) from exc
+    for directory in (current, *current.parents):
+        candidate = directory / MARKER_FILENAME
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise IpcDomainError(
+                "UNREGISTERED_WORKSPACE_MARKER",
+                f"Cannot inspect workspace marker '{candidate}': {exc}",
+            ) from exc
+        return candidate
     return None
 
 

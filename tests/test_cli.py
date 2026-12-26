@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -625,36 +626,86 @@ def test_init_fails_closed_on_dangling_workspace_marker_symlink(
     assert marker_path.readlink() == dangling_target
 
 
-def test_find_workspace_marker_oserror_returns_json_error_envelope(
+def test_status_fails_closed_on_nested_dangling_workspace_marker_symlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify CR-16: OSError while probing .learning-workspace returns a JSON error envelope."""
-    ws_dir = tmp_path / "unreadable-ws"
-    ws_dir.mkdir()
-    monkeypatch.chdir(ws_dir)
+    """Verify CR-16/CR-23: dangling .learning-workspace symlink in nested dir fails closed."""
+    root_dir = tmp_path / "root"
+    sub_dir = root_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    dangling_marker = sub_dir / ".learning-workspace"
+    dangling_marker.symlink_to(Path("/nonexistent"))
 
-    real_is_file = Path.is_file
+    with _running_daemon(tmp_path) as socket_path:
+        monkeypatch.chdir(root_dir)
+        assert (
+            cli.main(["--socket-path", str(socket_path), "init", "--name", "root-ws", "--json"])
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
 
-    def raising_is_file(self: Path) -> bool:
-        if self.name == ".learning-workspace":
-            raise PermissionError("Permission denied")
-        return real_is_file(self)
+        monkeypatch.chdir(sub_dir)
+        exit_code = cli.main(["status", "--json", "--socket-path", str(socket_path)])
 
-    monkeypatch.setattr(Path, "is_file", raising_is_file)
+    assert exit_code == 4
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "UNREGISTERED_WORKSPACE_MARKER"
+
+
+def test_status_fails_closed_on_workspace_marker_symlink_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CR-16/CR-23: self-referential .learning-workspace symlink loop fails closed."""
+    loop_dir = tmp_path / "loop"
+    loop_dir.mkdir()
+    marker_path = loop_dir / ".learning-workspace"
+    marker_path.symlink_to(marker_path)
+    monkeypatch.chdir(loop_dir)
 
     exit_code = cli.main(
         ["status", "--json", "--socket-path", str(tmp_path / "unused.sock")]
     )
 
-    assert exit_code in {4, 11}
+    assert exit_code == 4
     envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
     assert envelope.cli_schema_version == 1
     assert envelope.ok is False
-    assert envelope.error.code == (
-        "UNREGISTERED_WORKSPACE_MARKER" if exit_code == 4 else "MISSING_OR_LOCKED"
-    )
+    assert envelope.error.code == "UNREGISTERED_WORKSPACE_MARKER"
+
+
+def test_find_workspace_marker_oserror_returns_json_error_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CR-26: real POSIX EACCES during marker discovery fails closed with exit 4."""
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("Requires non-root POSIX environment to enforce chmod 0o000.")
+
+    unreadable_parent = tmp_path / "unreadable_parent"
+    child_dir = unreadable_parent / "child"
+    child_dir.mkdir(parents=True)
+    monkeypatch.chdir(child_dir)
+
+    os.chmod(unreadable_parent, 0o000)
+    try:
+        exit_code = cli.main(
+            ["status", "--json", "--socket-path", str(tmp_path / "unused.sock")]
+        )
+    finally:
+        os.chmod(unreadable_parent, 0o700)
+
+    assert exit_code == 4
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == 1
+    assert envelope.ok is False
+    assert envelope.error.code == "UNREGISTERED_WORKSPACE_MARKER"
 
 
 @pytest.mark.parametrize("bad_version", [2, "1"])
