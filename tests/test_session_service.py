@@ -1,4 +1,4 @@
-"""Red TDD tests for SessionService lifecycle, monotonic timing, and HTTP-seam mutations."""
+"""Tests for SessionService lifecycle, monotonic timing, and HTTP-seam mutations."""
 
 from __future__ import annotations
 
@@ -43,13 +43,11 @@ def _make_session_service(
     clocks: _FakeClocks,
     http_host: str = "127.0.0.1",
     http_port: int = 8765,
-    checkpoint_interval_ms: int = 1000,
 ) -> SessionService:
     return SessionService(
         conn,
         http_host=http_host,
         http_port=http_port,
-        checkpoint_interval_ms=checkpoint_interval_ms,
         monotonic_clock=clocks.monotonic,
         wall_clock=clocks.wall,
     )
@@ -128,6 +126,192 @@ def _make_two_question_rubric(objective_id: str) -> dict[str, Any]:
             },
         ],
     }
+
+
+def _make_three_question_questionnaire(
+    objective_id: str,
+    *,
+    timing: dict[str, Any],
+    title: str = "Three-Question Lifecycle Quiz",
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "title": title,
+        "objectives": [objective_id],
+        "timing": timing,
+        "questions": [
+            {
+                "id": "q1",
+                "type": "text",
+                "prompt": "Explain idempotency.",
+                "objectives": [objective_id],
+                "multiline": True,
+            },
+            {
+                "id": "q2",
+                "type": "select",
+                "prompt": "Select valid HTTP methods.",
+                "objectives": [objective_id],
+                "selection_mode": "multiple",
+                "options": [
+                    {"id": "get", "label": "GET"},
+                    {"id": "put", "label": "PUT"},
+                ],
+            },
+            {
+                "id": "q3",
+                "type": "code",
+                "prompt": "Write an idempotent helper.",
+                "objectives": [objective_id],
+                "language": "python",
+                "initial_buffer": "def handle(x):\n    pass\n",
+            },
+        ],
+    }
+
+
+def _make_three_question_rubric(objective_id: str) -> dict[str, Any]:
+    base = _make_two_question_rubric(objective_id)
+    base["criteria"].append(
+        {
+            "criterion_id": "c3",
+            "question_id": "q3",
+            "objective_id": objective_id,
+            "expected_answer": "Returns deterministic state without duplicate side effects.",
+            "attainment_levels": {
+                "COMPLETE": "Idempotent implementation.",
+                "PARTIAL": "Partially handles repeats.",
+                "INSUFFICIENT": "Not idempotent.",
+            },
+            "failure_modes": ["LOGICAL"],
+            "misconception_signatures": ["Appends on every call"],
+        }
+    )
+    return base
+
+
+def _make_all_primitives_questionnaire(
+    objective_id: str,
+    *,
+    timing: dict[str, Any],
+    title: str = "All Primitives Quiz",
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "title": title,
+        "objectives": [objective_id],
+        "timing": timing,
+        "questions": [
+            {
+                "id": "q_text",
+                "type": "text",
+                "prompt": "Define atomicity.",
+                "objectives": [objective_id],
+                "multiline": False,
+            },
+            {
+                "id": "q_code",
+                "type": "code",
+                "prompt": "Implement a swap.",
+                "objectives": [objective_id],
+                "language": "python",
+                "initial_buffer": "",
+            },
+            {
+                "id": "q_single",
+                "type": "select",
+                "prompt": "Pick one.",
+                "objectives": [objective_id],
+                "selection_mode": "single",
+                "options": [
+                    {"id": "a", "label": "Alpha"},
+                    {"id": "b", "label": "Beta"},
+                ],
+            },
+            {
+                "id": "q_multi",
+                "type": "select",
+                "prompt": "Pick any.",
+                "objectives": [objective_id],
+                "selection_mode": "multiple",
+                "options": [
+                    {"id": "x", "label": "X"},
+                    {"id": "y", "label": "Y"},
+                ],
+            },
+            {
+                "id": "q_map_order",
+                "type": "mapping",
+                "prompt": "Order the steps.",
+                "objectives": [objective_id],
+                "mapping_mode": "order",
+                "items": [
+                    {"id": "s1", "label": "Step 1"},
+                    {"id": "s2", "label": "Step 2"},
+                ],
+            },
+            {
+                "id": "q_map_assoc",
+                "type": "mapping",
+                "prompt": "Associate items.",
+                "objectives": [objective_id],
+                "mapping_mode": "associate",
+                "items": [
+                    {"id": "k1", "label": "Key 1"},
+                    {"id": "k2", "label": "Key 2"},
+                ],
+                "targets": [
+                    {"id": "v1", "label": "Val 1"},
+                    {"id": "v2", "label": "Val 2"},
+                ],
+            },
+        ],
+    }
+
+
+def _make_all_primitives_rubric(objective_id: str) -> dict[str, Any]:
+    qids = ("q_text", "q_code", "q_single", "q_multi", "q_map_order", "q_map_assoc")
+    return {
+        "schema_version": 1,
+        "criteria": [
+            {
+                "criterion_id": f"c_{qid}",
+                "question_id": qid,
+                "objective_id": objective_id,
+                "expected_answer": "Expected answer.",
+                "attainment_levels": {
+                    "COMPLETE": "Complete.",
+                    "PARTIAL": "Partial.",
+                    "INSUFFICIENT": "Insufficient.",
+                },
+                "failure_modes": ["CONCEPTUAL"],
+                "misconception_signatures": ["Common mistake"],
+            }
+            for qid in qids
+        ],
+    }
+
+
+def _register_assessment(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    *,
+    workspace_id: str,
+    questionnaire: dict[str, Any],
+    rubric: dict[str, Any],
+) -> str:
+    core = CoreService(db_conn, clock=clocks.wall)
+    registered = core.dispatch(
+        IpcRequest(
+            method="assessment.register",
+            params={
+                "workspace_id": workspace_id,
+                "questionnaire": questionnaire,
+                "rubric": rubric,
+            },
+        )
+    )
+    return str(registered["assessment_id"])
 
 
 def _get_attempt_row(conn: sqlite3.Connection, attempt_id: str) -> dict[str, Any]:
@@ -355,12 +539,15 @@ def test_ac_tim_01_wall_clock_jumps_do_not_affect_active_time(
     clocks.mono_ns += 5 * _NS_PER_SECOND
     paused = svc.pause(attempt_id)
     assert paused["accumulated_active_ns"] == 5 * _NS_PER_SECOND
+    assert paused["time_limit_ns"] == 60 * _NS_PER_SECOND
     assert _get_attempt_row(db_conn, attempt_id)["accumulated_active_ns"] == 5 * _NS_PER_SECOND
+    assert _get_attempt_row(db_conn, attempt_id)["time_limit_ns"] == 60 * _NS_PER_SECOND
 
     # While paused, advance both clocks sharply; paused duration must not count.
     clocks.wall_iso = "2025-01-01T00:00:00Z"
     clocks.mono_ns += 500 * _NS_PER_SECOND
-    svc.resume(attempt_id)
+    resumed = svc.resume(attempt_id)
+    assert resumed["time_limit_ns"] == 60 * _NS_PER_SECOND
 
     # Jump wall clock forward 2 years while monotonic advances only 10 seconds.
     clocks.wall_iso = "2028-12-26T07:00:00Z"
@@ -371,6 +558,7 @@ def test_ac_tim_01_wall_clock_jumps_do_not_affect_active_time(
     row = _get_attempt_row(db_conn, attempt_id)
     assert row["status"] == "ACTIVE"
     assert row["accumulated_active_ns"] == 15 * _NS_PER_SECOND
+    assert row["time_limit_ns"] == 60 * _NS_PER_SECOND
 
 
 def test_ac_tim_02_lazy_deadline_admission_caps_time_and_opens_interaction(
@@ -436,7 +624,7 @@ def test_pause_triggers_lazy_timeout_when_deadline_crossed(
     assert svc.redeem_bootstrap_token(token) is None
 
 
-def test_ac_tim_04_pause_resume_tokens_and_error_guards(
+def test_ac_sec_04_05_pause_resume_tokens_and_error_guards(
     db_conn: sqlite3.Connection,
     clocks: _FakeClocks,
     world: dict[str, str],
@@ -547,7 +735,8 @@ def test_http_seam_autosave_submit_blank_and_complete_gating(
     # Unknown question rejected cleanly.
     with pytest.raises(IpcDomainError) as unknown_q_exc:
         svc.autosave_response(attempt_id, "q-nonexistent", "text")
-    assert unknown_q_exc.value.exit_code in (2, 5)
+    assert unknown_q_exc.value.code == "NOT_FOUND"
+    assert unknown_q_exc.value.exit_code == 5
 
     # Autosave records DRAFT state and blocks completion.
     svc.autosave_response(attempt_id, "q1", "work in progress")
@@ -680,3 +869,383 @@ def test_exact_deadline_boundary(
     assert row_at["terminated_at"] is not None
     assert [r["disposition"] for r in _get_interaction_rows(db_conn, attempt_id)] == ["OPEN"]
     assert svc.redeem_bootstrap_token(token) is None
+
+
+@pytest.mark.parametrize("method_name", ["autosave_response", "submit_response"])
+@pytest.mark.parametrize(
+    ("question_id", "bad_payload"),
+    [
+        ("q_text", None),
+        ("q_text", 123),
+        ("q_text", True),
+        ("q_text", [1, 2]),
+        ("q_text", {"k": 1}),
+        ("q_text", float("nan")),
+        ("q_text", ["a", "b"]),
+        ("q_single", ["a"]),
+        ("q_code", ["print(1)"]),
+        ("q_multi", "x"),
+        ("q_map_order", "s1"),
+        ("q_map_assoc", "k1"),
+        pytest.param("q_text", "x" * (1024 * 1024 + 1), id="q_text-oversized_1mb_plus_1"),
+    ],
+)
+def test_response_payload_validation_rejects_invalid_and_oversized_inputs(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    method_name: str,
+    question_id: str,
+    bad_payload: Any,
+) -> None:
+    asmt_id = _register_assessment(
+        db_conn,
+        clocks,
+        workspace_id=world["ws_alpha"],
+        questionnaire=_make_all_primitives_questionnaire(
+            world["obj_id"],
+            timing={"mode": "untimed", "time_limit_seconds": None},
+        ),
+        rubric=_make_all_primitives_rubric(world["obj_id"]),
+    )
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(asmt_id, world["ws_alpha"])["attempt_id"]
+
+    action = getattr(svc, method_name)
+    with pytest.raises(IpcDomainError) as exc:
+        action(attempt_id, question_id, bad_payload)
+    assert exc.value.code == "VALIDATION_ERROR"
+    assert exc.value.exit_code == 2
+    assert _get_responses(db_conn, attempt_id)[question_id] == ("UNANSWERED", None)
+
+
+@pytest.mark.parametrize("method_name", ["autosave_response", "submit_response"])
+@pytest.mark.parametrize("question_id", ["q_text", "q_code", "q_single"])
+def test_response_payload_accepts_explicit_empty_string_for_string_primitives(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    method_name: str,
+    question_id: str,
+) -> None:
+    asmt_id = _register_assessment(
+        db_conn,
+        clocks,
+        workspace_id=world["ws_alpha"],
+        questionnaire=_make_all_primitives_questionnaire(
+            world["obj_id"],
+            timing={"mode": "untimed", "time_limit_seconds": None},
+        ),
+        rubric=_make_all_primitives_rubric(world["obj_id"]),
+    )
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(asmt_id, world["ws_alpha"])["attempt_id"]
+    expected_status = "DRAFT" if method_name == "autosave_response" else "SUBMITTED"
+
+    action = getattr(svc, method_name)
+    result = action(attempt_id, question_id, "")
+    assert result["response_status"] == expected_status
+    assert _get_responses(db_conn, attempt_id)[question_id] == (expected_status, "")
+
+
+def test_adopt_preexisting_active_attempt_with_reset_monotonic_clock(
+    db_conn: sqlite3.Connection,
+    world: dict[str, str],
+) -> None:
+    limit_ns = 60 * _NS_PER_SECOND
+    clocks1 = _FakeClocks(mono_ns=100 * _NS_PER_SECOND, wall_iso="2026-12-26T07:00:00Z")
+    svc1 = _make_session_service(db_conn, clocks=clocks1)
+    attempt_id = svc1.start(world["timed_asmt"], world["ws_alpha"])["attempt_id"]
+
+    clocks1.mono_ns += 45 * _NS_PER_SECOND
+    assert svc1.checkpoint_active() is True
+    assert _get_attempt_row(db_conn, attempt_id)["accumulated_active_ns"] == 45 * _NS_PER_SECOND
+
+    # Simulate a fresh daemon process whose monotonic clock restarted lower than before.
+    clocks2 = _FakeClocks(mono_ns=1 * _NS_PER_SECOND, wall_iso="2026-12-26T07:01:00Z")
+    svc2 = _make_session_service(db_conn, clocks=clocks2)
+
+    assert svc2.checkpoint_active() is True
+    adopted_row = _get_attempt_row(db_conn, attempt_id)
+    assert adopted_row["status"] == "ACTIVE"
+    assert adopted_row["accumulated_active_ns"] == 45 * _NS_PER_SECOND
+
+    clocks2.mono_ns += 10 * _NS_PER_SECOND
+    paused = svc2.pause(attempt_id)
+    assert paused["status"] == "PAUSED"
+    assert paused["accumulated_active_ns"] == 55 * _NS_PER_SECOND
+    assert paused["time_limit_ns"] == limit_ns
+
+    svc2.resume(attempt_id)
+    clocks2.mono_ns += 5 * _NS_PER_SECOND
+    assert svc2.admit_deadline() is True
+    final_row = _get_attempt_row(db_conn, attempt_id)
+    assert final_row["status"] == "TIMED_OUT"
+    assert final_row["accumulated_active_ns"] == limit_ns
+    assert final_row["terminated_at"] is not None
+
+
+def test_checkpoint_active_never_writes_over_limit_active_row_across_clock_reads(
+    db_conn: sqlite3.Connection,
+    world: dict[str, str],
+) -> None:
+    limit_ns = 60 * _NS_PER_SECOND
+    # Call 1 (start): 0; Call 2 (admit_deadline inside checkpoint): limit_ns - 1;
+    # Call 3+ (checkpoint persistence read): limit_ns + 500.
+    readings = iter([0, limit_ns - 1, limit_ns + 500])
+
+    def scripted_monotonic() -> int:
+        return next(readings, limit_ns + 500)
+
+    svc = SessionService(
+        db_conn,
+        http_host="127.0.0.1",
+        http_port=8765,
+        monotonic_clock=scripted_monotonic,
+        wall_clock=lambda: "2026-12-26T07:01:00Z",
+    )
+    started = svc.start(world["timed_asmt"], world["ws_alpha"])
+    attempt_id = started["attempt_id"]
+    token = _extract_token(started["launch_url"])
+
+    assert svc.checkpoint_active() is True
+    row = _get_attempt_row(db_conn, attempt_id)
+    assert row["status"] == "TIMED_OUT"
+    assert row["accumulated_active_ns"] == limit_ns
+    assert row["terminated_at"] is not None
+    assert [r["disposition"] for r in _get_interaction_rows(db_conn, attempt_id)] == ["OPEN"]
+    assert svc.redeem_bootstrap_token(token) is None
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "autosave_response",
+        "submit_response",
+        "complete_attempt",
+        "pause",
+        "close_early",
+        "resume",
+    ],
+)
+@pytest.mark.parametrize("at_limit", [False, True])
+def test_exact_deadline_boundary_matrix(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    operation: str,
+    at_limit: bool,
+) -> None:
+    limit_ns = 60 * _NS_PER_SECOND
+    target_ns = limit_ns if at_limit else limit_ns - 1
+    svc = _make_session_service(db_conn, clocks=clocks)
+    started = svc.start(world["timed_asmt"], world["ws_alpha"])
+    attempt_id = started["attempt_id"]
+    token = _extract_token(started["launch_url"])
+
+    if operation == "complete_attempt":
+        svc.submit_response(attempt_id, "q1", "answer 1")
+        svc.submit_response(attempt_id, "q2", ["get", "put"])
+
+    if operation == "resume":
+        svc.pause(attempt_id)
+        db_conn.execute(
+            "UPDATE attempts SET accumulated_active_ns = ? WHERE attempt_id = ?",
+            (target_ns, attempt_id),
+        )
+        db_conn.commit()
+    else:
+        clocks.mono_ns += target_ns
+
+    def invoke() -> dict[str, Any]:
+        if operation == "autosave_response":
+            return svc.autosave_response(attempt_id, "q1", "draft")
+        if operation == "submit_response":
+            return svc.submit_response(attempt_id, "q1", "submitted")
+        if operation == "complete_attempt":
+            return svc.complete_attempt(attempt_id)
+        if operation == "pause":
+            return svc.pause(attempt_id)
+        if operation == "close_early":
+            return svc.close_early(attempt_id)
+        return svc.resume(attempt_id)
+
+    if at_limit:
+        with pytest.raises(IpcDomainError) as exc:
+            invoke()
+        assert exc.value.code == "INVALID_STATE_TRANSITION"
+        assert exc.value.exit_code == 15
+        row = _get_attempt_row(db_conn, attempt_id)
+        assert row["status"] == "TIMED_OUT"
+        assert row["accumulated_active_ns"] == limit_ns
+        assert row["terminated_at"] is not None
+        assert [r["disposition"] for r in _get_interaction_rows(db_conn, attempt_id)] == ["OPEN"]
+        assert svc.redeem_bootstrap_token(token) is None
+        return
+
+    result = invoke()
+    if operation == "autosave_response":
+        assert result["response_status"] == "DRAFT"
+        assert _get_attempt_row(db_conn, attempt_id)["status"] == "ACTIVE"
+    elif operation == "submit_response":
+        assert result["response_status"] == "SUBMITTED"
+        assert _get_attempt_row(db_conn, attempt_id)["status"] == "ACTIVE"
+    elif operation == "complete_attempt":
+        assert result["status"] == "COMPLETED"
+        assert result["accumulated_active_ns"] == limit_ns - 1
+    elif operation == "pause":
+        assert result["status"] == "PAUSED"
+        assert result["accumulated_active_ns"] == limit_ns - 1
+        assert result["time_limit_ns"] == limit_ns
+    elif operation == "close_early":
+        assert result["status"] == "CLOSED_EARLY"
+        assert result["accumulated_active_ns"] == limit_ns - 1
+    else:
+        assert result["status"] == "ACTIVE"
+        assert result["accumulated_active_ns"] == limit_ns - 1
+        assert result["time_limit_ns"] == limit_ns
+
+
+def test_timed_out_when_all_items_submitted_preserves_submitted_responses(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    limit_ns = 60 * _NS_PER_SECOND
+    svc = _make_session_service(db_conn, clocks=clocks)
+    started = svc.start(world["timed_asmt"], world["ws_alpha"])
+    attempt_id = started["attempt_id"]
+    token = _extract_token(started["launch_url"])
+
+    svc.submit_response(attempt_id, "q1", "final text")
+    svc.submit_response(attempt_id, "q2", ["get", "put"])
+
+    # Time expires while learner reviews already-submitted responses.
+    clocks.mono_ns += limit_ns + 5 * _NS_PER_SECOND
+    assert svc.admit_deadline() is True
+
+    row = _get_attempt_row(db_conn, attempt_id)
+    assert row["status"] == "TIMED_OUT"
+    assert row["accumulated_active_ns"] == limit_ns
+    assert row["terminated_at"] is not None
+    assert _get_responses(db_conn, attempt_id) == {
+        "q1": ("SUBMITTED", "final text"),
+        "q2": ("SUBMITTED", ["get", "put"]),
+    }
+    assert [r["disposition"] for r in _get_interaction_rows(db_conn, attempt_id)] == ["OPEN"]
+    assert svc.redeem_bootstrap_token(token) is None
+
+
+@pytest.mark.parametrize("terminal_status", ["TIMED_OUT", "CLOSED_EARLY"])
+def test_terminal_preserves_mixed_response_triad(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    terminal_status: str,
+) -> None:
+    limit_ns = 60 * _NS_PER_SECOND
+    asmt_id = _register_assessment(
+        db_conn,
+        clocks,
+        workspace_id=world["ws_alpha"],
+        questionnaire=_make_three_question_questionnaire(
+            world["obj_id"],
+            timing={"mode": "timed", "time_limit_seconds": 60},
+        ),
+        rubric=_make_three_question_rubric(world["obj_id"]),
+    )
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(asmt_id, world["ws_alpha"])["attempt_id"]
+
+    svc.submit_response(attempt_id, "q1", "submitted answer")
+    svc.autosave_response(attempt_id, "q2", ["get"])
+    # q3 intentionally remains UNANSWERED.
+
+    if terminal_status == "TIMED_OUT":
+        clocks.mono_ns += limit_ns
+        assert svc.admit_deadline() is True
+        expected_active_ns = limit_ns
+    else:
+        clocks.mono_ns += 15 * _NS_PER_SECOND
+        closed = svc.close_early(attempt_id)
+        assert closed["status"] == "CLOSED_EARLY"
+        expected_active_ns = 15 * _NS_PER_SECOND
+
+    row = _get_attempt_row(db_conn, attempt_id)
+    assert row["status"] == terminal_status
+    assert row["accumulated_active_ns"] == expected_active_ns
+    assert _get_responses(db_conn, attempt_id) == {
+        "q1": ("SUBMITTED", "submitted answer"),
+        "q2": ("DRAFT", ["get"]),
+        "q3": ("UNANSWERED", None),
+    }
+
+
+@pytest.mark.parametrize("terminal_status", ["COMPLETED", "CLOSED_EARLY", "TIMED_OUT"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "autosave_response",
+        "submit_response",
+        "pause",
+        "resume",
+        "complete_attempt",
+        "close_early",
+    ],
+)
+def test_absorbing_terminal_states_reject_all_six_transitions(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    terminal_status: str,
+    operation: str,
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(world["timed_asmt"], world["ws_alpha"])["attempt_id"]
+
+    if terminal_status == "COMPLETED":
+        svc.submit_response(attempt_id, "q1", "answer")
+        svc.submit_response(attempt_id, "q2", ["get"])
+        svc.complete_attempt(attempt_id)
+    elif terminal_status == "CLOSED_EARLY":
+        svc.close_early(attempt_id)
+    else:
+        clocks.mono_ns += 60 * _NS_PER_SECOND
+        assert svc.admit_deadline() is True
+
+    actions = {
+        "autosave_response": lambda: svc.autosave_response(attempt_id, "q1", "draft"),
+        "submit_response": lambda: svc.submit_response(attempt_id, "q1", "final"),
+        "pause": lambda: svc.pause(attempt_id),
+        "resume": lambda: svc.resume(attempt_id),
+        "complete_attempt": lambda: svc.complete_attempt(attempt_id),
+        "close_early": lambda: svc.close_early(attempt_id),
+    }
+    with pytest.raises(IpcDomainError) as exc:
+        actions[operation]()
+    assert exc.value.code == "INVALID_STATE_TRANSITION"
+    assert exc.value.exit_code == 15
+    assert _get_attempt_row(db_conn, attempt_id)["status"] == terminal_status
+    assert len(_get_interaction_rows(db_conn, attempt_id)) == 1
+
+
+def test_draft_autosave_cannot_downgrade_submitted_response_but_submit_can_update(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks)
+    attempt_id = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+
+    svc.submit_response(attempt_id, "q1", "initial answer")
+    assert _get_responses(db_conn, attempt_id)["q1"] == ("SUBMITTED", "initial answer")
+
+    with pytest.raises(IpcDomainError) as downgrade_exc:
+        svc.autosave_response(attempt_id, "q1", "stale draft")
+    assert downgrade_exc.value.code == "INVALID_STATE_TRANSITION"
+    assert downgrade_exc.value.exit_code == 15
+    assert _get_responses(db_conn, attempt_id)["q1"] == ("SUBMITTED", "initial answer")
+
+    updated = svc.submit_response(attempt_id, "q1", "revised answer")
+    assert updated["response_status"] == "SUBMITTED"
+    assert _get_responses(db_conn, attempt_id)["q1"] == ("SUBMITTED", "revised answer")

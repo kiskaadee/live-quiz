@@ -6,28 +6,26 @@ import json
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
-from uuid import uuid4
+from typing import Any, cast
 
 from live_quiz.ipc.errors import IpcDomainError
-from live_quiz.schemas.contracts import Questionnaire, ResponsePayload, validate_questionnaire
+from live_quiz.schemas.contracts import (
+    CodeQuestion,
+    Question,
+    Questionnaire,
+    ResponsePayload,
+    SelectQuestion,
+    TextQuestion,
+    validate_questionnaire,
+)
+from live_quiz.services._common import new_id, utc_now_iso, write_transaction
 from live_quiz.store import queries
 
 _NS_PER_SECOND = 1_000_000_000
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
-
-
-def _utc_now_iso() -> str:
-    """Return the current UTC timestamp in strict ISO-8601 format ending with 'Z'."""
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _new_id(prefix: str) -> str:
-    """Generate an opaque flat identifier with the given domain prefix."""
-    return f"{prefix}-{uuid4().hex[:12]}"
+MAX_RESPONSE_PAYLOAD_BYTES = 1 * 1024 * 1024
 
 
 def _iso_to_epoch_ns(iso_ts: str) -> int:
@@ -43,20 +41,70 @@ def _is_active_uniqueness_error(exc: sqlite3.IntegrityError) -> bool:
     return "attempts.status" in message or "idx_attempts_single_active" in message
 
 
-@contextmanager
-def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
-    """Execute a mutation batch inside an explicit BEGIN IMMEDIATE transaction."""
-    if conn.in_transaction:
-        conn.rollback()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
+def _is_exact_str_list(value: Any) -> bool:
+    """Return True iff value is an exact list containing only exact str elements."""
+    if type(value) is not list:
+        return False
+    return all(type(item) is str for item in cast(list[Any], value))
+
+
+def _is_exact_str_dict(value: Any) -> bool:
+    """Return True iff value is an exact dict containing only exact str keys and values."""
+    if type(value) is not dict:
+        return False
+    return all(
+        type(key) is str and type(val) is str for key, val in cast(dict[Any, Any], value).items()
+    )
+
+
+def _validate_and_serialize_response_payload(question: Question, payload: Any) -> str:
+    """Validate payload shape strictly against the question primitive and serialize to JSON."""
+    if isinstance(question, (TextQuestion, CodeQuestion)):
+        if type(payload) is not str:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Question '{question.id}' ({question.type}) requires a string payload",
+            )
+    elif isinstance(question, SelectQuestion):
+        if question.selection_mode == "single":
+            if type(payload) is not str:
+                raise IpcDomainError(
+                    "VALIDATION_ERROR",
+                    f"Question '{question.id}' (select/single) requires a string payload",
+                )
+        elif not _is_exact_str_list(payload):
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Question '{question.id}' (select/multiple) requires a list of strings payload",
+            )
     else:
-        conn.commit()
+        if question.mapping_mode == "order":
+            if not _is_exact_str_list(payload):
+                raise IpcDomainError(
+                    "VALIDATION_ERROR",
+                    f"Question '{question.id}' (mapping/order) requires a list of strings payload",
+                )
+        elif not _is_exact_str_dict(payload):
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                f"Question '{question.id}' (mapping/associate) requires a dict[str, str] payload",
+            )
+
+    try:
+        payload_json = json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    except (ValueError, TypeError) as exc:
+        raise IpcDomainError(
+            "VALIDATION_ERROR",
+            f"Response payload for question '{question.id}' is not valid JSON",
+        ) from exc
+
+    if len(payload_json.encode("utf-8")) > MAX_RESPONSE_PAYLOAD_BYTES:
+        raise IpcDomainError(
+            "VALIDATION_ERROR",
+            f"Response payload for question '{question.id}' exceeds "
+            f"{MAX_RESPONSE_PAYLOAD_BYTES} bytes",
+        )
+    return payload_json
 
 
 class SessionService:
@@ -73,14 +121,12 @@ class SessionService:
         *,
         http_host: str = "127.0.0.1",
         http_port: int = 0,
-        checkpoint_interval_ms: int = 1000,
         monotonic_clock: Callable[[], int] = time.monotonic_ns,
-        wall_clock: Callable[[], str] = _utc_now_iso,
+        wall_clock: Callable[[], str] = utc_now_iso,
     ) -> None:
         self._conn = conn
         self._http_host = http_host
         self._http_port = http_port
-        self._checkpoint_interval_ms = checkpoint_interval_ms
         self._monotonic_clock = monotonic_clock
         self._wall_clock = wall_clock
 
@@ -154,52 +200,57 @@ class SessionService:
             )
         return attempt
 
-    def _transition_to_timed_out(self, attempt: dict[str, Any], *, now_wall: str) -> None:
+    def _transition_to_timed_out_in_tx(self, attempt: dict[str, Any], *, now_wall: str) -> None:
+        """Persist TIMED_OUT state and OPEN interaction inside the caller's write transaction."""
         attempt_id: str = attempt["attempt_id"]
         time_limit_ns = int(attempt["time_limit_ns"])
         wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
-        with _write_transaction(self._conn):
-            current = queries.get_attempt_by_id(self._conn, attempt_id)
-            if current is None or current["status"] != "ACTIVE":
-                return
-            queries.update_attempt_state(
-                self._conn,
-                attempt_id=attempt_id,
-                status="TIMED_OUT",
-                accumulated_active_ns=time_limit_ns,
-                wall_clock_duration_ns=wall_ns,
-                updated_at=now_wall,
-                terminated_at=now_wall,
-            )
-            queries.insert_interaction(
-                self._conn,
-                interaction_id=_new_id("int"),
-                attempt_id=attempt_id,
-                disposition="OPEN",
-                created_at=now_wall,
-                updated_at=now_wall,
-            )
+        queries.update_attempt_state(
+            self._conn,
+            attempt_id=attempt_id,
+            status="TIMED_OUT",
+            accumulated_active_ns=time_limit_ns,
+            wall_clock_duration_ns=wall_ns,
+            updated_at=now_wall,
+            terminated_at=now_wall,
+        )
+        queries.insert_interaction(
+            self._conn,
+            interaction_id=new_id("int"),
+            attempt_id=attempt_id,
+            disposition="OPEN",
+            created_at=now_wall,
+            updated_at=now_wall,
+        )
+
+    def _finalize_timed_out_state(self, attempt_id: str) -> None:
         if self._active_attempt_id == attempt_id:
             self._clear_active_tracking()
         self._invalidate_tokens_for_attempt(attempt_id)
 
     def admit_deadline(self) -> bool:
         """Lazily transition an expired ACTIVE attempt to TIMED_OUT and open its interaction."""
-        active_summary = queries.get_active_attempt(self._conn)
-        if active_summary is None:
-            self._clear_active_tracking()
-            return False
+        timed_out_id: str | None = None
+        with write_transaction(self._conn):
+            active_summary = queries.get_active_attempt(self._conn)
+            if active_summary is None:
+                self._clear_active_tracking()
+                return False
 
-        attempt = queries.get_attempt_by_id(self._conn, active_summary["attempt_id"])
-        if attempt is None or attempt["status"] != "ACTIVE":
-            self._clear_active_tracking()
-            return False
+            attempt = queries.get_attempt_by_id(self._conn, active_summary["attempt_id"])
+            if attempt is None or attempt["status"] != "ACTIVE":
+                self._clear_active_tracking()
+                return False
 
-        now_mono = self._monotonic_clock()
-        elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
-        time_limit_ns: int | None = attempt["time_limit_ns"]
-        if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
-            self._transition_to_timed_out(attempt, now_wall=self._wall_clock())
+            now_mono = self._monotonic_clock()
+            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+            time_limit_ns: int | None = attempt["time_limit_ns"]
+            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                self._transition_to_timed_out_in_tx(attempt, now_wall=self._wall_clock())
+                timed_out_id = attempt["attempt_id"]
+
+        if timed_out_id is not None:
+            self._finalize_timed_out_state(timed_out_id)
             return True
         return False
 
@@ -208,32 +259,43 @@ class SessionService:
         if self.admit_deadline():
             return True
 
-        active_summary = queries.get_active_attempt(self._conn)
-        if active_summary is None:
-            return False
+        timed_out_id: str | None = None
+        attempt_id: str = ""
+        elapsed_ns = 0
+        now_mono = 0
 
-        attempt = queries.get_attempt_by_id(self._conn, active_summary["attempt_id"])
-        if attempt is None or attempt["status"] != "ACTIVE":
-            return False
-
-        now_mono = self._monotonic_clock()
-        now_wall = self._wall_clock()
-        elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
-        wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
-
-        with _write_transaction(self._conn):
-            current = queries.get_attempt_by_id(self._conn, attempt["attempt_id"])
-            if current is None or current["status"] != "ACTIVE":
+        with write_transaction(self._conn):
+            active_summary = queries.get_active_attempt(self._conn)
+            if active_summary is None:
                 return False
-            queries.update_attempt_timing(
-                self._conn,
-                attempt_id=attempt["attempt_id"],
-                accumulated_active_ns=elapsed_ns,
-                wall_clock_duration_ns=wall_ns,
-                updated_at=now_wall,
-            )
 
-        self._set_active_tracking(attempt["attempt_id"], elapsed_ns, now_mono)
+            attempt = queries.get_attempt_by_id(self._conn, active_summary["attempt_id"])
+            if attempt is None or attempt["status"] != "ACTIVE":
+                return False
+
+            attempt_id = attempt["attempt_id"]
+            now_mono = self._monotonic_clock()
+            now_wall = self._wall_clock()
+            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+            time_limit_ns: int | None = attempt["time_limit_ns"]
+            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                timed_out_id = attempt_id
+            else:
+                wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+                queries.update_attempt_timing(
+                    self._conn,
+                    attempt_id=attempt_id,
+                    accumulated_active_ns=elapsed_ns,
+                    wall_clock_duration_ns=wall_ns,
+                    updated_at=now_wall,
+                )
+
+        if timed_out_id is not None:
+            self._finalize_timed_out_state(timed_out_id)
+            return True
+
+        self._set_active_tracking(attempt_id, elapsed_ns, now_mono)
         return True
 
     def start(self, assessment_id: str, workspace_id: str) -> dict[str, Any]:
@@ -255,23 +317,19 @@ class SessionService:
         else:
             time_limit_ns = None
 
-        if queries.get_active_attempt(self._conn) is not None:
-            raise IpcDomainError(
-                "ACTIVE_SESSION_EXISTS",
-                "Another quiz attempt is already ACTIVE",
-            )
-
-        attempt_id = _new_id("att")
-        now_wall = self._wall_clock()
-        now_mono = self._monotonic_clock()
+        attempt_id = new_id("att")
+        now_wall = ""
+        now_mono = 0
 
         try:
-            with _write_transaction(self._conn):
+            with write_transaction(self._conn):
                 if queries.get_active_attempt(self._conn) is not None:
                     raise IpcDomainError(
                         "ACTIVE_SESSION_EXISTS",
                         "Another quiz attempt is already ACTIVE",
                     )
+                now_wall = self._wall_clock()
+                now_mono = self._monotonic_clock()
                 queries.insert_attempt(
                     self._conn,
                     attempt_id=attempt_id,
@@ -319,54 +377,45 @@ class SessionService:
         """Transition a PAUSED attempt back to ACTIVE and mint a fresh bootstrap token."""
         self.admit_deadline()
 
-        attempt = self._require_attempt(attempt_id)
-        if attempt["status"] != "PAUSED":
-            raise IpcDomainError(
-                "INVALID_STATE_TRANSITION",
-                f"Attempt '{attempt_id}' is '{attempt['status']}', expected 'PAUSED'",
-            )
-
-        if queries.get_active_attempt(self._conn) is not None:
-            raise IpcDomainError(
-                "ACTIVE_SESSION_EXISTS",
-                "Another quiz attempt is already ACTIVE",
-            )
-
-        accum_ns = int(attempt["accumulated_active_ns"])
-        time_limit_ns: int | None = attempt["time_limit_ns"]
-        if time_limit_ns is not None and accum_ns >= time_limit_ns:
-            self._transition_to_timed_out(attempt, now_wall=self._wall_clock())
-            raise IpcDomainError(
-                "INVALID_STATE_TRANSITION",
-                f"Attempt '{attempt_id}' has reached its time limit and timed out",
-            )
-
-        now_wall = self._wall_clock()
-        now_mono = self._monotonic_clock()
-        wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+        timed_out = False
+        attempt: dict[str, Any] = {}
+        accum_ns = 0
+        time_limit_ns: int | None = None
+        now_wall = ""
+        now_mono = 0
 
         try:
-            with _write_transaction(self._conn):
-                current = self._require_attempt(attempt_id)
-                if current["status"] != "PAUSED":
+            with write_transaction(self._conn):
+                attempt = self._require_attempt(attempt_id)
+                if attempt["status"] != "PAUSED":
                     raise IpcDomainError(
                         "INVALID_STATE_TRANSITION",
-                        f"Attempt '{attempt_id}' is '{current['status']}', expected 'PAUSED'",
+                        f"Attempt '{attempt_id}' is '{attempt['status']}', expected 'PAUSED'",
                     )
                 if queries.get_active_attempt(self._conn) is not None:
                     raise IpcDomainError(
                         "ACTIVE_SESSION_EXISTS",
                         "Another quiz attempt is already ACTIVE",
                     )
-                queries.update_attempt_state(
-                    self._conn,
-                    attempt_id=attempt_id,
-                    status="ACTIVE",
-                    accumulated_active_ns=accum_ns,
-                    wall_clock_duration_ns=wall_ns,
-                    updated_at=now_wall,
-                    terminated_at=None,
-                )
+
+                accum_ns = int(attempt["accumulated_active_ns"])
+                time_limit_ns = attempt["time_limit_ns"]
+                now_wall = self._wall_clock()
+                if time_limit_ns is not None and accum_ns >= time_limit_ns:
+                    self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                    timed_out = True
+                else:
+                    now_mono = self._monotonic_clock()
+                    wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+                    queries.update_attempt_state(
+                        self._conn,
+                        attempt_id=attempt_id,
+                        status="ACTIVE",
+                        accumulated_active_ns=accum_ns,
+                        wall_clock_duration_ns=wall_ns,
+                        updated_at=now_wall,
+                        terminated_at=None,
+                    )
         except sqlite3.IntegrityError as exc:
             if _is_active_uniqueness_error(exc):
                 raise IpcDomainError(
@@ -374,6 +423,13 @@ class SessionService:
                     "Another quiz attempt is already ACTIVE",
                 ) from exc
             raise
+
+        if timed_out:
+            self._finalize_timed_out_state(attempt_id)
+            raise IpcDomainError(
+                "INVALID_STATE_TRANSITION",
+                f"Attempt '{attempt_id}' has reached its time limit and timed out",
+            )
 
         self._set_active_tracking(attempt_id, accum_ns, now_mono)
         token = self._mint_bootstrap_token(attempt_id)
@@ -391,32 +447,40 @@ class SessionService:
     def pause(self, attempt_id: str) -> dict[str, Any]:
         """Commit monotonic elapsed time, transition ACTIVE -> PAUSED, and invalidate tokens."""
         self.admit_deadline()
-        attempt = self._require_active_attempt(attempt_id)
 
-        now_mono = self._monotonic_clock()
-        now_wall = self._wall_clock()
-        elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
-        time_limit_ns: int | None = attempt["time_limit_ns"]
-        if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
-            self._transition_to_timed_out(attempt, now_wall=now_wall)
+        timed_out = False
+        attempt: dict[str, Any] = {}
+        elapsed_ns = 0
+        time_limit_ns: int | None = None
+        now_wall = ""
+
+        with write_transaction(self._conn):
+            attempt = self._require_active_attempt(attempt_id)
+            now_mono = self._monotonic_clock()
+            now_wall = self._wall_clock()
+            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+            time_limit_ns = attempt["time_limit_ns"]
+            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                timed_out = True
+            else:
+                wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+                queries.update_attempt_state(
+                    self._conn,
+                    attempt_id=attempt_id,
+                    status="PAUSED",
+                    accumulated_active_ns=elapsed_ns,
+                    wall_clock_duration_ns=wall_ns,
+                    updated_at=now_wall,
+                    terminated_at=None,
+                )
+
+        if timed_out:
+            self._finalize_timed_out_state(attempt_id)
             raise IpcDomainError(
                 "INVALID_STATE_TRANSITION",
                 f"Attempt '{attempt_id}' has reached its time limit and timed out",
             )
-
-        wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
-        with _write_transaction(self._conn):
-            current = self._require_active_attempt(attempt_id)
-            queries.update_attempt_state(
-                self._conn,
-                attempt_id=attempt_id,
-                status="PAUSED",
-                accumulated_active_ns=elapsed_ns,
-                wall_clock_duration_ns=wall_ns,
-                updated_at=now_wall,
-                terminated_at=None,
-            )
-            _ = current
 
         if self._active_attempt_id == attempt_id:
             self._clear_active_tracking()
@@ -434,52 +498,57 @@ class SessionService:
     def close_early(self, attempt_id: str) -> dict[str, Any]:
         """Transition ACTIVE or PAUSED attempt to CLOSED_EARLY and open its interaction."""
         self.admit_deadline()
-        attempt = self._require_attempt(attempt_id)
-        if attempt["status"] not in ("ACTIVE", "PAUSED"):
-            raise IpcDomainError(
-                "INVALID_STATE_TRANSITION",
-                f"Attempt '{attempt_id}' is '{attempt['status']}', expected 'ACTIVE' or 'PAUSED'",
-            )
 
-        now_mono = self._monotonic_clock()
-        now_wall = self._wall_clock()
-        if attempt["status"] == "ACTIVE":
-            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
-            time_limit_ns: int | None = attempt["time_limit_ns"]
-            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
-                self._transition_to_timed_out(attempt, now_wall=now_wall)
+        timed_out = False
+        attempt: dict[str, Any] = {}
+        elapsed_ns = 0
+        now_wall = ""
+
+        with write_transaction(self._conn):
+            attempt = self._require_attempt(attempt_id)
+            if attempt["status"] not in ("ACTIVE", "PAUSED"):
                 raise IpcDomainError(
                     "INVALID_STATE_TRANSITION",
-                    f"Attempt '{attempt_id}' has reached its time limit and timed out",
-                )
-        else:
-            elapsed_ns = int(attempt["accumulated_active_ns"])
-
-        wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
-        with _write_transaction(self._conn):
-            current = self._require_attempt(attempt_id)
-            if current["status"] not in ("ACTIVE", "PAUSED"):
-                raise IpcDomainError(
-                    "INVALID_STATE_TRANSITION",
-                    f"Attempt '{attempt_id}' is '{current['status']}', "
+                    f"Attempt '{attempt_id}' is '{attempt['status']}', "
                     "expected 'ACTIVE' or 'PAUSED'",
                 )
-            queries.update_attempt_state(
-                self._conn,
-                attempt_id=attempt_id,
-                status="CLOSED_EARLY",
-                accumulated_active_ns=elapsed_ns,
-                wall_clock_duration_ns=wall_ns,
-                updated_at=now_wall,
-                terminated_at=now_wall,
-            )
-            queries.insert_interaction(
-                self._conn,
-                interaction_id=_new_id("int"),
-                attempt_id=attempt_id,
-                disposition="OPEN",
-                created_at=now_wall,
-                updated_at=now_wall,
+
+            now_mono = self._monotonic_clock()
+            now_wall = self._wall_clock()
+            if attempt["status"] == "ACTIVE":
+                elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+                time_limit_ns: int | None = attempt["time_limit_ns"]
+                if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                    self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                    timed_out = True
+            else:
+                elapsed_ns = int(attempt["accumulated_active_ns"])
+
+            if not timed_out:
+                wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+                queries.update_attempt_state(
+                    self._conn,
+                    attempt_id=attempt_id,
+                    status="CLOSED_EARLY",
+                    accumulated_active_ns=elapsed_ns,
+                    wall_clock_duration_ns=wall_ns,
+                    updated_at=now_wall,
+                    terminated_at=now_wall,
+                )
+                queries.insert_interaction(
+                    self._conn,
+                    interaction_id=new_id("int"),
+                    attempt_id=attempt_id,
+                    disposition="OPEN",
+                    created_at=now_wall,
+                    updated_at=now_wall,
+                )
+
+        if timed_out:
+            self._finalize_timed_out_state(attempt_id)
+            raise IpcDomainError(
+                "INVALID_STATE_TRANSITION",
+                f"Attempt '{attempt_id}' has reached its time limit and timed out",
             )
 
         if self._active_attempt_id == attempt_id:
@@ -515,32 +584,61 @@ class SessionService:
         response_status: str,
     ) -> dict[str, Any]:
         self.admit_deadline()
-        attempt = self._require_active_attempt(attempt_id)
-        if payload is None:
-            raise IpcDomainError(
-                "VALIDATION_ERROR",
-                f"{response_status} response requires a non-null payload",
-            )
 
-        questionnaire = self._load_questionnaire(attempt["assessment_id"])
-        valid_question_ids = {q.id for q in questionnaire.questions}
-        if question_id not in valid_question_ids:
-            raise IpcDomainError(
-                "NOT_FOUND",
-                f"Question '{question_id}' not found in assessment '{attempt['assessment_id']}'",
-            )
+        timed_out = False
+        now_wall = ""
 
-        now_wall = self._wall_clock()
-        payload_json = json.dumps(payload)
-        with _write_transaction(self._conn):
-            self._require_active_attempt(attempt_id)
-            queries.upsert_attempt_response(
-                self._conn,
-                attempt_id=attempt_id,
-                question_id=question_id,
-                response_status=response_status,
-                payload_json=payload_json,
-                updated_at=now_wall,
+        with write_transaction(self._conn):
+            attempt = self._require_active_attempt(attempt_id)
+            now_mono = self._monotonic_clock()
+            now_wall = self._wall_clock()
+            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+            time_limit_ns: int | None = attempt["time_limit_ns"]
+            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                timed_out = True
+            else:
+                questionnaire = self._load_questionnaire(attempt["assessment_id"])
+                question = next(
+                    (q for q in questionnaire.questions if q.id == question_id),
+                    None,
+                )
+                if question is None:
+                    raise IpcDomainError(
+                        "NOT_FOUND",
+                        f"Question '{question_id}' not found in assessment "
+                        f"'{attempt['assessment_id']}'",
+                    )
+
+                payload_json = _validate_and_serialize_response_payload(question, payload)
+
+                if response_status == "DRAFT":
+                    existing_rows = queries.list_attempt_responses(self._conn, attempt_id)
+                    existing = next(
+                        (row for row in existing_rows if row["question_id"] == question_id),
+                        None,
+                    )
+                    if existing is not None and existing["response_status"] == "SUBMITTED":
+                        raise IpcDomainError(
+                            "INVALID_STATE_TRANSITION",
+                            f"Cannot downgrade SUBMITTED response for question '{question_id}' "
+                            "to DRAFT",
+                        )
+
+                queries.upsert_attempt_response(
+                    self._conn,
+                    attempt_id=attempt_id,
+                    question_id=question_id,
+                    response_status=response_status,
+                    payload_json=payload_json,
+                    updated_at=now_wall,
+                )
+
+        if timed_out:
+            self._finalize_timed_out_state(attempt_id)
+            raise IpcDomainError(
+                "INVALID_STATE_TRANSITION",
+                f"Attempt '{attempt_id}' has reached its time limit and timed out",
             )
 
         return {
@@ -571,50 +669,63 @@ class SessionService:
     def complete_attempt(self, attempt_id: str) -> dict[str, Any]:
         """Transition ACTIVE -> COMPLETED once every question has a SUBMITTED response."""
         self.admit_deadline()
-        attempt = self._require_active_attempt(attempt_id)
 
-        questionnaire = self._load_questionnaire(attempt["assessment_id"])
-        expected_ids = [q.id for q in questionnaire.questions]
+        timed_out = False
+        attempt: dict[str, Any] = {}
+        elapsed_ns = 0
+        time_limit_ns: int | None = None
+        now_wall = ""
 
-        responses = queries.list_attempt_responses(self._conn, attempt_id)
-        status_by_question = {row["question_id"]: row["response_status"] for row in responses}
-        non_submitted = [qid for qid in expected_ids if status_by_question.get(qid) != "SUBMITTED"]
-        if non_submitted:
-            raise IpcDomainError(
-                "INVALID_STATE_TRANSITION",
-                f"Cannot complete attempt '{attempt_id}'; non-submitted questions: {non_submitted}",
-            )
+        with write_transaction(self._conn):
+            attempt = self._require_active_attempt(attempt_id)
+            now_mono = self._monotonic_clock()
+            now_wall = self._wall_clock()
+            elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
+            time_limit_ns = attempt["time_limit_ns"]
+            if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
+                self._transition_to_timed_out_in_tx(attempt, now_wall=now_wall)
+                timed_out = True
+            else:
+                questionnaire = self._load_questionnaire(attempt["assessment_id"])
+                expected_ids = [q.id for q in questionnaire.questions]
+                responses = queries.list_attempt_responses(self._conn, attempt_id)
+                status_by_question = {
+                    row["question_id"]: row["response_status"] for row in responses
+                }
+                non_submitted = [
+                    qid for qid in expected_ids if status_by_question.get(qid) != "SUBMITTED"
+                ]
+                if non_submitted:
+                    raise IpcDomainError(
+                        "INVALID_STATE_TRANSITION",
+                        f"Cannot complete attempt '{attempt_id}'; "
+                        f"non-submitted questions: {non_submitted}",
+                    )
 
-        now_mono = self._monotonic_clock()
-        now_wall = self._wall_clock()
-        elapsed_ns = self._elapsed_active_ns(attempt, now_mono)
-        time_limit_ns: int | None = attempt["time_limit_ns"]
-        if time_limit_ns is not None and elapsed_ns >= time_limit_ns:
-            self._transition_to_timed_out(attempt, now_wall=now_wall)
+                wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
+                queries.update_attempt_state(
+                    self._conn,
+                    attempt_id=attempt_id,
+                    status="COMPLETED",
+                    accumulated_active_ns=elapsed_ns,
+                    wall_clock_duration_ns=wall_ns,
+                    updated_at=now_wall,
+                    terminated_at=now_wall,
+                )
+                queries.insert_interaction(
+                    self._conn,
+                    interaction_id=new_id("int"),
+                    attempt_id=attempt_id,
+                    disposition="OPEN",
+                    created_at=now_wall,
+                    updated_at=now_wall,
+                )
+
+        if timed_out:
+            self._finalize_timed_out_state(attempt_id)
             raise IpcDomainError(
                 "INVALID_STATE_TRANSITION",
                 f"Attempt '{attempt_id}' has reached its time limit and timed out",
-            )
-
-        wall_ns = self._compute_wall_duration_ns(attempt, now_wall)
-        with _write_transaction(self._conn):
-            self._require_active_attempt(attempt_id)
-            queries.update_attempt_state(
-                self._conn,
-                attempt_id=attempt_id,
-                status="COMPLETED",
-                accumulated_active_ns=elapsed_ns,
-                wall_clock_duration_ns=wall_ns,
-                updated_at=now_wall,
-                terminated_at=now_wall,
-            )
-            queries.insert_interaction(
-                self._conn,
-                interaction_id=_new_id("int"),
-                attempt_id=attempt_id,
-                disposition="OPEN",
-                created_at=now_wall,
-                updated_at=now_wall,
             )
 
         if self._active_attempt_id == attempt_id:

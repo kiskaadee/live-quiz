@@ -6,12 +6,9 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
-from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -32,39 +29,12 @@ from live_quiz.schemas.contracts import (
     validate_questionnaire,
     validate_rubric,
 )
+from live_quiz.services._common import new_id, utc_now_iso, write_transaction
 from live_quiz.services.evaluation import EvaluationService
 from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
 _OBSERVATION_KINDS: frozenset[str] = frozenset({"INTRODUCED", "EXPLORED", "PRACTICED"})
-
-
-def _utc_now_iso() -> str:
-    """Return the current UTC timestamp in strict ISO-8601 format ending with 'Z'."""
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _new_id(prefix: str) -> str:
-    """Generate an opaque flat identifier with the given domain prefix."""
-    return f"{prefix}-{uuid4().hex[:12]}"
-
-
-@contextmanager
-def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
-    """Execute a mutation batch inside an explicit BEGIN IMMEDIATE transaction."""
-    # Why: Python's sqlite3 may have an implicit transaction open; clearing it before
-    # BEGIN IMMEDIATE guarantees atomic write-lock acquisition and clean rollback on error.
-    if conn.in_transaction:
-        conn.rollback()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    else:
-        conn.commit()
 
 
 def _require_non_empty_str(params: Mapping[str, Any], key: str) -> str:
@@ -134,12 +104,11 @@ class CoreService:
         monotonic_clock: Callable[[], int] | None = None,
     ) -> None:
         self._conn = conn
-        self._clock: Callable[[], str] = clock if clock is not None else _utc_now_iso
+        self._clock: Callable[[], str] = clock if clock is not None else utc_now_iso
         self._session = SessionService(
             conn,
             http_host=http_host,
             http_port=http_port,
-            checkpoint_interval_ms=checkpoint_interval_ms,
             monotonic_clock=monotonic_clock if monotonic_clock is not None else time.monotonic_ns,
             wall_clock=self._clock,
         )
@@ -246,9 +215,9 @@ class CoreService:
             if name is not None and name.strip()
             else (Path(root_path).name or root_path)
         )
-        workspace_id = _new_id("ws")
+        workspace_id = new_id("ws")
         created_at = self._clock()
-        with _write_transaction(self._conn):
+        with write_transaction(self._conn):
             existing_by_path = queries.get_workspace_by_root_path(self._conn, root_path)
             if existing_by_path is not None:
                 return {
@@ -334,9 +303,9 @@ class CoreService:
     def _catalog_add_competency(self, params: dict[str, Any]) -> dict[str, Any]:
         title = _require_non_empty_str(params, "title")
         description = _optional_str(params, "description") or ""
-        competency_id = _new_id("comp")
+        competency_id = new_id("comp")
         created_at = self._clock()
-        with _write_transaction(self._conn):
+        with write_transaction(self._conn):
             queries.insert_competency(
                 self._conn,
                 competency_id=competency_id,
@@ -355,10 +324,10 @@ class CoreService:
         title = _require_non_empty_str(params, "title")
         evidence = _require_non_empty_str(params, "evidence")
         competency_ids = _optional_str_list(params, "competency_ids")
-        objective_id = _new_id("obj")
+        objective_id = new_id("obj")
         created_at = self._clock()
 
-        with _write_transaction(self._conn):
+        with write_transaction(self._conn):
             queries.insert_objective(
                 self._conn,
                 objective_id=objective_id,
@@ -424,9 +393,9 @@ class CoreService:
         if queries.get_objective_by_id(self._conn, objective_id) is None:
             raise IpcDomainError("NOT_FOUND", f"Objective '{objective_id}' not found")
 
-        observation_id = _new_id("obs")
+        observation_id = new_id("obs")
         created_at = self._clock()
-        with _write_transaction(self._conn):
+        with write_transaction(self._conn):
             queries.insert_observation(
                 self._conn,
                 observation_id=observation_id,
@@ -473,12 +442,12 @@ class CoreService:
 
         fingerprint = audit_fingerprint(questionnaire)
         objective_ids = list(dict.fromkeys(questionnaire.objectives))
-        assessment_id = _new_id("asmt")
+        assessment_id = new_id("asmt")
         created_at = self._clock()
         questionnaire_json = json.dumps(questionnaire.model_dump(mode="json"))
         rubric_json = json.dumps(rubric.model_dump(mode="json"))
 
-        with _write_transaction(self._conn):
+        with write_transaction(self._conn):
             queries.insert_assessment(
                 self._conn,
                 assessment_id=assessment_id,
