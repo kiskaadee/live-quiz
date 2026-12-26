@@ -39,7 +39,8 @@ def _map_sqlite_error(exc: Exception) -> CliError | None:
         return None
     import sqlite3
 
-    # OperationalError subclasses DatabaseError, so check OperationalError first.
+    # Check DatabaseError and sqlite_errorcode first, then OperationalError message tokens
+    # before general DatabaseError corruption tokens (OperationalError subclasses DatabaseError).
     if not isinstance(exc, sqlite3.DatabaseError):
         return None
 

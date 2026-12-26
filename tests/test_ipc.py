@@ -504,6 +504,9 @@ def test_ipc_server_bounds_concurrent_connections(tmp_path: Path) -> None:
             assert max_in_flight <= max_concurrent
         finally:
             release.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             await server.stop()
