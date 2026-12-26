@@ -6,16 +6,18 @@ import json
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 from live_quiz.store.admin import provision_db
 
@@ -37,69 +39,117 @@ class _RunningDaemon:
     db_path: Path
     socket_path: Path
     run_dir: Path
+    stdout_file: TextIO
+    stderr_file: TextIO
+    stopped: bool = False
+    _stop_result: tuple[int, str, str] | None = None
 
     def stop(self, *, timeout: float = 5.0) -> tuple[int, str, str]:
-        """Send SIGTERM if still running and return `(returncode, stdout, stderr)`."""
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
+        """Send SIGTERM if still running, close log files, and return `(rc, stdout, stderr)`."""
+        if self.stopped and self._stop_result is not None:
+            return self._stop_result
         try:
-            stdout, stderr = self.process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            stdout, stderr = self.process.communicate(timeout=timeout)
-        return self.process.returncode, stdout, stderr
+            if self.process.poll() is None:
+                self.process.send_signal(signal.SIGTERM)
+            try:
+                rc = self.process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                rc = self.process.wait(timeout=timeout)
+            self.stdout_file.flush()
+            self.stderr_file.flush()
+            self.stdout_file.seek(0)
+            self.stderr_file.seek(0)
+            stdout_text = self.stdout_file.read()
+            stderr_text = self.stderr_file.read()
+        finally:
+            self.stdout_file.close()
+            self.stderr_file.close()
+            self.stopped = True
+        self._stop_result = (rc, stdout_text, stderr_text)
+        return self._stop_result
 
 
 @contextmanager
 def _running_lmsd_subprocess(tmp_path: Path) -> Generator[_RunningDaemon]:
     """Provision a temp DB and spawn a real `lmsd` subprocess on a private UDS socket."""
     db_path = tmp_path / "lms.sqlite3"
-    run_dir = tmp_path / "run"
-    run_dir.mkdir(mode=0o700)
-    os.chmod(run_dir, 0o700)
-    socket_path = run_dir / "lmsd.sock"
+    stdout_log = tmp_path / "lmsd.stdout.log"
+    stderr_log = tmp_path / "lmsd.stderr.log"
     provision_db(db_path)
 
     lmsd_bin = _resolve_script("lmsd")
-    proc = subprocess.Popen(
-        [
-            str(lmsd_bin),
-            "--db-path",
-            str(db_path),
-            "--socket-path",
-            str(socket_path),
-            "--http-host",
-            "127.0.0.1",
-            "--http-port",
-            "0",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    daemon = _RunningDaemon(
-        process=proc,
-        db_path=db_path,
-        socket_path=socket_path,
-        run_dir=run_dir,
-    )
+    with tempfile.TemporaryDirectory(prefix="lq-") as sock_tmp:
+        run_dir = Path(sock_tmp) / "r"
+        # Intentionally start overly permissive so the test proves lmsd tightens it to 0o700.
+        run_dir.mkdir(mode=0o755)
+        os.chmod(run_dir, 0o755)
+        socket_path = run_dir / "s.sock"
 
-    try:
-        deadline = time.monotonic() + 10.0
-        while not socket_path.is_socket():
-            if proc.poll() is not None:
-                stdout, stderr = proc.communicate(timeout=2.0)
-                raise AssertionError(
-                    f"lmsd exited early with rc={proc.returncode} "
-                    f"(stdout={stdout!r}, stderr={stderr!r})"
-                )
-            if time.monotonic() >= deadline:
-                raise AssertionError(f"Timed out waiting for lmsd socket at {socket_path}")
-            time.sleep(0.05)
-        yield daemon
-    finally:
-        if proc.poll() is None:
-            daemon.stop()
+        stdout_file = stdout_log.open("w+", encoding="utf-8")
+        try:
+            stderr_file = stderr_log.open("w+", encoding="utf-8")
+        except BaseException:
+            stdout_file.close()
+            raise
+
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(lmsd_bin),
+                    "--db-path",
+                    str(db_path),
+                    "--socket-path",
+                    str(socket_path),
+                    "--http-host",
+                    "127.0.0.1",
+                    "--http-port",
+                    "0",
+                ],
+                stdout=stdout_file,
+                stderr=stderr_file,
+                text=True,
+            )
+        except BaseException:
+            stdout_file.close()
+            stderr_file.close()
+            raise
+
+        daemon = _RunningDaemon(
+            process=proc,
+            db_path=db_path,
+            socket_path=socket_path,
+            run_dir=run_dir,
+            stdout_file=stdout_file,
+            stderr_file=stderr_file,
+        )
+
+        try:
+            deadline = time.monotonic() + 10.0
+            while True:
+                if proc.poll() is not None:
+                    rc, stdout, stderr = daemon.stop()
+                    raise AssertionError(
+                        f"lmsd exited early with rc={rc} "
+                        f"(stdout={stdout!r}, stderr={stderr!r})"
+                    )
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(0.2)
+                        probe.connect(str(socket_path))
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        rc, stdout, stderr = daemon.stop()
+                        raise AssertionError(
+                            f"Timed out waiting for lmsd socket at {socket_path} "
+                            f"(rc={rc}, stdout={stdout!r}, stderr={stderr!r})"
+                        ) from None
+                    time.sleep(0.05)
+            yield daemon
+        finally:
+            if not daemon.stopped:
+                daemon.stop()
 
 
 def _run_learningctl(
@@ -129,7 +179,9 @@ def _run_learningctl(
     )
     parsed = json.loads(completed.stdout)
     assert isinstance(parsed, dict)
-    return completed.returncode, cast(dict[str, Any], parsed), completed.stderr
+    envelope = cast(dict[str, Any], parsed)
+    assert envelope.get("cli_schema_version") == 1
+    return completed.returncode, envelope, completed.stderr
 
 
 def _write_dogfood_pair(target_dir: Path, objective_id: str) -> tuple[Path, Path]:
@@ -202,7 +254,7 @@ def _write_dogfood_pair(target_dir: Path, objective_id: str) -> tuple[Path, Path
     return q_path, r_path
 
 
-def test_e2e_daemon_and_cli_full_m1_workflow(tmp_path: Path) -> None:
+def test_e2e_m1_workspace_to_registration_lifecycle(tmp_path: Path) -> None:
     """Exercise real lmsd + learningctl subprocesses end to end through registration and stop."""
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir()
@@ -263,6 +315,15 @@ def test_e2e_daemon_and_cli_full_m1_workflow(tmp_path: Path) -> None:
         assert err == ""
         objective_id = obj_env["data"]["objective_id"]
 
+        rc, match_env, err = _run_learningctl(
+            ["catalog", "search", "--query", "CLI Isolation"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0
+        assert err == ""
+        assert [row["objective_id"] for row in match_env["data"]["objectives"]] == [objective_id]
+
         rc, search_env, err = _run_learningctl(
             ["catalog", "search", "--query", "%"],
             cwd=ws_dir,
@@ -303,6 +364,9 @@ def test_e2e_daemon_and_cli_full_m1_workflow(tmp_path: Path) -> None:
         assert val_env["data"]["valid"] is True
         assert val_env["data"]["rubric_validated"] is True
         fingerprint = val_env["data"]["audit_fingerprint"]
+        assert isinstance(fingerprint, str)
+        assert len(fingerprint) == 64
+        assert all(c in "0123456789abcdef" for c in fingerprint)
 
         rc, reg_env, err = _run_learningctl(
             [
@@ -342,7 +406,7 @@ def test_e2e_daemon_and_cli_full_m1_workflow(tmp_path: Path) -> None:
         assert status_env["data"]["workspace_id"] == workspace_id
 
         # Secondary read-only SQLite URI verification confirms persisted truth.
-        conn = sqlite3.connect(f"file:{daemon.db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{daemon.db_path.as_uri()}?mode=ro", uri=True)
         try:
             counts = {
                 table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
@@ -407,8 +471,8 @@ def test_e2e_copied_workspace_marker_fails_closed(tmp_path: Path) -> None:
         assert copied_marker.read_bytes() == marker_bytes
 
 
-def test_e2e_json_argparse_error_and_sqlite_isolation(tmp_path: Path) -> None:
-    """Invalid CLI args emit JSON VALIDATION_ERROR (exit 2); CLI import never loads sqlite3."""
+def test_learningctl_json_argparse_error_returns_validation_error(tmp_path: Path) -> None:
+    """Invalid CLI args emit JSON VALIDATION_ERROR with exit code 2."""
     rc, err_env, err = _run_learningctl(
         ["status", "--bogus"],
         cwd=tmp_path,
@@ -420,15 +484,26 @@ def test_e2e_json_argparse_error_and_sqlite_isolation(tmp_path: Path) -> None:
     assert err_env["command"] == "status"
     assert err_env["error"]["code"] == "VALIDATION_ERROR"
 
+
+def test_learningctl_cli_execution_does_not_load_sqlite3() -> None:
+    """Executing a learningctl command path never imports sqlite3."""
+    script = (
+        "import sys\n"
+        "from live_quiz.cli import main\n"
+        "try:\n"
+        "    rc = main(['--json', 'status', '--bogus'])\n"
+        "except SystemExit as exc:\n"
+        "    rc = exc.code if isinstance(exc.code, int) else 1\n"
+        "assert 'sqlite3' not in sys.modules, 'sqlite3 was loaded during CLI execution'\n"
+        "raise SystemExit(rc)\n"
+    )
     isolation = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, live_quiz.cli; assert 'sqlite3' not in sys.modules",
-        ],
+        [sys.executable, "-c", script],
         capture_output=True,
         text=True,
         timeout=10.0,
         check=False,
     )
-    assert isolation.returncode == 0, f"stderr={isolation.stderr!r}"
+    assert isolation.returncode == 2, (
+        f"rc={isolation.returncode}, stdout={isolation.stdout!r}, stderr={isolation.stderr!r}"
+    )
