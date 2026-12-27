@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1380,3 +1380,219 @@ def test_response_payload_rejects_lone_utf16_surrogate(
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
     assert _get_responses(db_conn, attempt_id)["q1"] == ("UNANSWERED", None)
+
+
+_FORBIDDEN_RUBRIC_KEYS = frozenset(
+    {
+        "expected_answer",
+        "attainment_levels",
+        "failure_modes",
+        "misconception_signatures",
+        "criteria",
+        "rubric",
+        "rubric_json",
+    }
+)
+
+
+def _assert_no_rubric_keys_recursive(value: Any, *, path: str = "$") -> None:
+    if isinstance(value, dict):
+        for key, item in cast(dict[Any, Any], value).items():
+            assert key not in _FORBIDDEN_RUBRIC_KEYS, f"Forbidden rubric key '{key}' at {path}"
+            _assert_no_rubric_keys_recursive(item, path=f"{path}.{key}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(cast(list[Any], value)):
+            _assert_no_rubric_keys_recursive(item, path=f"{path}[{idx}]")
+
+
+def test_set_http_port_updates_launch_url_ipv4_and_ipv6(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    # Why: lmsd binds an ephemeral loopback port (0) before knowing the OS-assigned port.
+    svc_v4 = _make_session_service(db_conn, clocks=clocks, http_host="127.0.0.1", http_port=0)
+    svc_v4.set_http_port(41234)
+    started = svc_v4.start(world["timed_asmt"], world["ws_alpha"])
+    parsed_start = urlparse(str(started["launch_url"]))
+    assert parsed_start.hostname == "127.0.0.1"
+    assert parsed_start.port == 41234
+
+    svc_v4.pause(started["attempt_id"])
+    svc_v4.set_http_port(42345)
+    resumed = svc_v4.resume(started["attempt_id"])
+    parsed_resume = urlparse(str(resumed["launch_url"]))
+    assert parsed_resume.hostname == "127.0.0.1"
+    assert parsed_resume.port == 42345
+
+    svc_v4.close_early(started["attempt_id"])
+
+    svc_v6 = _make_session_service(db_conn, clocks=clocks, http_host="::1", http_port=0)
+    svc_v6.set_http_port(43456)
+    started_v6 = svc_v6.start(world["untimed_asmt"], world["ws_beta"])
+    assert started_v6["launch_url"].startswith("http://[::1]:43456/session/bootstrap?token=")
+
+
+@pytest.mark.parametrize("bad_port", [-1, -100, 65536, 99999])
+def test_set_http_port_rejects_out_of_range(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    bad_port: int,
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks, http_port=8765)
+    with pytest.raises(ValueError):
+        svc.set_http_port(bad_port)
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    ["pause", "close_early", "complete_attempt", "admit_deadline_timeout"],
+)
+def test_token_invalidation_callback_invoked_on_session_termination(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    trigger: str,
+) -> None:
+    # Why: AC-SEC-05(c) requires active HTTP session cookies to be revoked immediately on
+    # pause, close_early, complete_attempt, or lazy timeout.
+    svc = _make_session_service(db_conn, clocks=clocks)
+    started = svc.start(world["timed_asmt"], world["ws_alpha"])
+    attempt_id = started["attempt_id"]
+
+    invalidated: list[str] = []
+    # Register after start() so we assert the termination/pause hook itself fires.
+    svc.register_token_invalidation_callback(invalidated.append)
+
+    if trigger == "pause":
+        svc.pause(attempt_id)
+    elif trigger == "close_early":
+        svc.close_early(attempt_id)
+    elif trigger == "complete_attempt":
+        svc.submit_response(attempt_id, "q1", "answer 1")
+        svc.submit_response(attempt_id, "q2", ["get", "put"])
+        svc.complete_attempt(attempt_id)
+    else:
+        clocks.mono_ns += 60 * _NS_PER_SECOND
+        assert svc.admit_deadline() is True
+
+    assert invalidated == [attempt_id]
+
+
+def test_get_public_session_active_timed_and_untimed_dto_and_zero_rubric_keys(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks)
+
+    # Timed ACTIVE attempt with mixed DRAFT / SUBMITTED responses.
+    timed = svc.start(world["timed_asmt"], world["ws_alpha"])
+    timed_id = timed["attempt_id"]
+    clocks.wall_iso = "2026-12-26T07:00:05Z"
+    svc.autosave_response(timed_id, "q1", "draft answer")
+    clocks.wall_iso = "2026-12-26T07:00:10Z"
+    svc.submit_response(timed_id, "q2", ["get", "put"])
+    clocks.mono_ns += 15 * _NS_PER_SECOND
+
+    dto = svc.get_public_session(timed_id)
+    assert dto["attempt_id"] == timed_id
+    assert dto["assessment_id"] == world["timed_asmt"]
+    assert dto["workspace_id"] == world["ws_alpha"]
+    assert dto["status"] == "ACTIVE"
+    assert dto["title"] == "Timed Quiz"
+    assert dto["timing"] == {"mode": "timed", "time_limit_seconds": 60}
+    assert dto["accumulated_active_ns"] == 15 * _NS_PER_SECOND
+    assert dto["time_limit_ns"] == 60 * _NS_PER_SECOND
+    assert dto["remaining_ns"] == 45 * _NS_PER_SECOND
+    assert [q["id"] for q in dto["questions"]] == ["q1", "q2"]
+    assert dto["responses"] == {
+        "q1": {
+            "response_status": "DRAFT",
+            "payload": "draft answer",
+            "updated_at": "2026-12-26T07:00:05Z",
+        },
+        "q2": {
+            "response_status": "SUBMITTED",
+            "payload": ["get", "put"],
+            "updated_at": "2026-12-26T07:00:10Z",
+        },
+    }
+    _assert_no_rubric_keys_recursive(dto)
+
+    svc.close_early(timed_id)
+
+    # Untimed ACTIVE attempt with seeded UNANSWERED responses.
+    untimed = svc.start(world["untimed_asmt"], world["ws_beta"])
+    untimed_id = untimed["attempt_id"]
+    clocks.mono_ns += 10 * _NS_PER_SECOND
+
+    untimed_dto = svc.get_public_session(untimed_id)
+    assert untimed_dto["attempt_id"] == untimed_id
+    assert untimed_dto["status"] == "ACTIVE"
+    assert untimed_dto["title"] == "Untimed Quiz"
+    assert untimed_dto["timing"] == {"mode": "untimed", "time_limit_seconds": None}
+    assert untimed_dto["accumulated_active_ns"] == 10 * _NS_PER_SECOND
+    assert untimed_dto["time_limit_ns"] is None
+    assert untimed_dto["remaining_ns"] is None
+    assert untimed_dto["responses"]["q1"]["response_status"] == "UNANSWERED"
+    assert untimed_dto["responses"]["q1"]["payload"] is None
+    assert untimed_dto["responses"]["q2"]["response_status"] == "UNANSWERED"
+    assert untimed_dto["responses"]["q2"]["payload"] is None
+    _assert_no_rubric_keys_recursive(untimed_dto)
+
+
+def test_get_public_session_error_guards_and_lazy_deadline(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks)
+
+    with pytest.raises(IpcDomainError) as missing_exc:
+        svc.get_public_session("att-missing")
+    assert missing_exc.value.code == "NOT_FOUND"
+    assert missing_exc.value.exit_code == 5
+
+    # PAUSED rejected.
+    paused_attempt = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+    svc.pause(paused_attempt)
+    with pytest.raises(IpcDomainError) as paused_exc:
+        svc.get_public_session(paused_attempt)
+    assert paused_exc.value.code == "INVALID_STATE_TRANSITION"
+    assert paused_exc.value.exit_code == 15
+
+    # CLOSED_EARLY rejected.
+    svc.close_early(paused_attempt)
+    with pytest.raises(IpcDomainError) as closed_exc:
+        svc.get_public_session(paused_attempt)
+    assert closed_exc.value.code == "INVALID_STATE_TRANSITION"
+    assert closed_exc.value.exit_code == 15
+
+    # COMPLETED rejected.
+    completed_attempt = svc.start(world["untimed_asmt"], world["ws_beta"])["attempt_id"]
+    svc.submit_response(completed_attempt, "q1", "done")
+    svc.submit_response(completed_attempt, "q2", ["get"])
+    svc.complete_attempt(completed_attempt)
+    with pytest.raises(IpcDomainError) as completed_exc:
+        svc.get_public_session(completed_attempt)
+    assert completed_exc.value.code == "INVALID_STATE_TRANSITION"
+    assert completed_exc.value.exit_code == 15
+
+    # Why: AC-TIM-02 requires read entry points to trigger lazy deadline admission before
+    # returning session state.
+    timed_attempt = svc.start(world["timed_asmt"], world["ws_alpha"])["attempt_id"]
+    invalidated: list[str] = []
+    svc.register_token_invalidation_callback(invalidated.append)
+
+    clocks.mono_ns += 75 * _NS_PER_SECOND
+    with pytest.raises(IpcDomainError) as timed_out_exc:
+        svc.get_public_session(timed_attempt)
+    assert timed_out_exc.value.code == "INVALID_STATE_TRANSITION"
+    assert timed_out_exc.value.exit_code == 15
+
+    row = _get_attempt_row(db_conn, timed_attempt)
+    assert row["status"] == "TIMED_OUT"
+    assert row["accumulated_active_ns"] == 60 * _NS_PER_SECOND
+    assert [r["disposition"] for r in _get_interaction_rows(db_conn, timed_attempt)] == ["OPEN"]
+    assert invalidated == [timed_attempt]
