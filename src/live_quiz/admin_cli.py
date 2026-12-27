@@ -1,0 +1,239 @@
+"""Standalone out-of-band operator CLI (``lmsd-admin``) for SQLite administration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
+from live_quiz.store.admin import (
+    backup_db,
+    inspect_db_health,
+    migrate_db,
+    provision_db,
+    restore_db,
+)
+from live_quiz.store.backup import BackupVerificationError
+from live_quiz.store.health import DbHealthError
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``lmsd-admin``."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit single-line JSON output on stdout.",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="lmsd-admin",
+        description="Out-of-band SQLite administration CLI for lmsd.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit single-line JSON output on stdout.",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    provision_parser = subparsers.add_parser(
+        "provision",
+        parents=[common],
+        help="Provision a new SQLite database or verify an existing one idempotently.",
+    )
+    provision_parser.add_argument("--db-path", type=Path, required=True)
+
+    health_parser = subparsers.add_parser(
+        "health",
+        parents=[common],
+        help="Inspect SQLite database health without mutating state.",
+    )
+    health_parser.add_argument("--db-path", type=Path, required=True)
+
+    migrate_parser = subparsers.add_parser(
+        "migrate",
+        parents=[common],
+        help="Migrate an existing SQLite database to the current schema version.",
+    )
+    migrate_parser.add_argument("--db-path", type=Path, required=True)
+    migrate_parser.add_argument("--backup-dir", type=Path, default=None)
+
+    backup_parser = subparsers.add_parser(
+        "backup",
+        parents=[common],
+        help="Create a verified online SQLite backup with owner-only permissions.",
+    )
+    backup_parser.add_argument("--db-path", type=Path, required=True)
+    backup_parser.add_argument("--dest", type=Path, required=True)
+
+    restore_parser = subparsers.add_parser(
+        "restore",
+        parents=[common],
+        help="Restore a SQLite database atomically from a verified backup.",
+    )
+    restore_parser.add_argument("--backup-path", type=Path, required=True)
+    restore_parser.add_argument("--db-path", type=Path, required=True)
+    restore_parser.add_argument("--pre-restore-backup-dir", type=Path, default=None)
+
+    return parser
+
+
+def _emit_success(
+    *,
+    command: str,
+    data: dict[str, Any],
+    as_json: bool,
+    plain_message: str,
+) -> int:
+    if as_json:
+        payload = {"ok": True, "command": command, "data": data}
+        print(json.dumps(payload))
+    else:
+        print(plain_message)
+    return 0
+
+
+def _emit_error(
+    *,
+    command: str,
+    code: CliErrorCode,
+    message: str,
+    as_json: bool,
+) -> int:
+    if as_json:
+        payload = {
+            "ok": False,
+            "command": command,
+            "error": {"code": code, "message": message},
+        }
+        print(json.dumps(payload))
+    else:
+        print(f"lmsd-admin: {code}: {message}", file=sys.stderr)
+    return exit_code_for_error(code)
+
+
+def _run_command(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
+    command: str = args.command
+    if command == "provision":
+        db_path: Path = args.db_path
+        version = provision_db(db_path)
+        data: dict[str, Any] = {
+            "schema_version": version,
+            "db_path": str(db_path),
+        }
+        return data, f"provisioned {db_path} (schema_version={version})"
+
+    if command == "health":
+        db_path = args.db_path
+        status = inspect_db_health(db_path)
+        if not status.ok:
+            code = status.error_code if status.error_code is not None else "MISSING_OR_LOCKED"
+            raise DbHealthError(code, status.detail)
+        data = {
+            "ok": True,
+            "error_code": None,
+            "schema_version": status.schema_version,
+            "detail": status.detail,
+            "db_path": str(db_path),
+        }
+        return data, f"healthy {db_path} (schema_version={status.schema_version}): {status.detail}"
+
+    if command == "migrate":
+        db_path = args.db_path
+        backup_dir: Path | None = args.backup_dir
+        version = migrate_db(db_path, backup_dir=backup_dir)
+        data = {
+            "schema_version": version,
+            "db_path": str(db_path),
+            "backup_dir": str(backup_dir) if backup_dir is not None else None,
+        }
+        return data, f"migrated {db_path} (schema_version={version})"
+
+    if command == "backup":
+        db_path = args.db_path
+        dest: Path = args.dest
+        status = inspect_db_health(db_path)
+        if not status.ok and status.error_code != "MIGRATION_REQUIRED":
+            code = status.error_code if status.error_code is not None else "MISSING_OR_LOCKED"
+            raise DbHealthError(code, status.detail)
+        backup_db(db_path, dest)
+        if os.name == "posix":
+            os.chmod(dest, 0o600)
+        data = {
+            "db_path": str(db_path),
+            "dest": str(dest),
+        }
+        return data, f"backed up {db_path} to {dest}"
+
+    if command == "restore":
+        backup_path: Path = args.backup_path
+        db_path = args.db_path
+        pre_restore_backup_dir: Path | None = args.pre_restore_backup_dir
+        version = restore_db(
+            backup_path,
+            db_path,
+            pre_restore_backup_dir=pre_restore_backup_dir,
+        )
+        data = {
+            "schema_version": version,
+            "backup_path": str(backup_path),
+            "db_path": str(db_path),
+            "pre_restore_backup_dir": (
+                str(pre_restore_backup_dir) if pre_restore_backup_dir is not None else None
+            ),
+        }
+        return data, f"restored {backup_path} to {db_path} (schema_version={version})"
+
+    raise ValueError(f"Unsupported command: {command}")
+
+
+_DB_TO_CLI_ERROR: dict[str, CliErrorCode] = {
+    "NOT_PROVISIONED": "NOT_PROVISIONED",
+    "MISSING_OR_LOCKED": "MISSING_OR_LOCKED",
+    "CORRUPT": "CORRUPT",
+    "MIGRATION_REQUIRED": "MIGRATION_REQUIRED",
+    "UNSUPPORTED_SCHEMA": "UNSUPPORTED_SCHEMA",
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the ``lmsd-admin`` operator CLI."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    command: str = args.command
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        data, plain_message = _run_command(args)
+    except DbHealthError as exc:
+        code = _DB_TO_CLI_ERROR.get(exc.code, "MISSING_OR_LOCKED")
+        return _emit_error(command=command, code=code, message=exc.detail, as_json=as_json)
+    except BackupVerificationError as exc:
+        return _emit_error(command=command, code="CORRUPT", message=str(exc), as_json=as_json)
+    except OSError as exc:
+        return _emit_error(
+            command=command,
+            code="MISSING_OR_LOCKED",
+            message=str(exc),
+            as_json=as_json,
+        )
+
+    return _emit_success(
+        command=command,
+        data=data,
+        as_json=as_json,
+        plain_message=plain_message,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
