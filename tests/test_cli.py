@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import sqlite3
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -21,8 +22,17 @@ from live_quiz.schemas.cli_contracts import (
     CLI_SCHEMA_VERSION,
     CliErrorEnvelope,
     CliSuccessEnvelope,
+    ConsolidationResult,
+    DebriefCheckpoint,
+    InteractionDetail,
+    InteractionSummary,
 )
-from live_quiz.schemas.contracts import audit_fingerprint, validate_questionnaire
+from live_quiz.schemas.contracts import (
+    Attempt,
+    Evaluation,
+    audit_fingerprint,
+    validate_questionnaire,
+)
 from live_quiz.store.admin import provision_db
 
 
@@ -1872,3 +1882,821 @@ def test_evaluate_submit_file_rejects_oversized_payload(
     assert envelope.ok is False
     assert envelope.command == "evaluate submit"
     assert envelope.error.code == "VALIDATION_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# T4 Red tests: interaction lifecycle, mastery queries, and rubric-free export
+# ---------------------------------------------------------------------------
+
+
+def _submit_unanswered_evaluation(
+    socket_path: Path,
+    *,
+    attempt_id: str,
+    assessment_id: str,
+    objective_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Submit a schema-valid UNANSWERED evaluation via stdin for a 2-question attempt."""
+    eval_payload = _make_unanswered_evaluation(
+        attempt_id=attempt_id,
+        assessment_id=assessment_id,
+        objective_id=objective_id,
+        question_ids=["q1", "q2"],
+        criterion_ids=["c1", "c2"],
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(eval_payload)))
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "evaluate",
+            "submit",
+            "--attempt-id",
+            attempt_id,
+            "--evaluation",
+            "-",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+
+def test_interaction_show_defer_and_checkpoint_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """interaction show/defer/checkpoint validate strict contracts and probe list handling."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        # Before evaluation: awaiting_evaluation, no checkpoint, no evaluation.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "show",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        show_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert show_env.cli_schema_version == CLI_SCHEMA_VERSION
+        assert show_env.command == "interaction show"
+        detail = InteractionDetail.model_validate(show_env.data)
+        assert detail.interaction.disposition == "OPEN"
+        assert detail.interaction.sub_phase == "awaiting_evaluation"
+        assert detail.checkpoint is None
+        assert detail.evaluation is None
+
+        # Defer keeps disposition OPEN and sets non-null deferred_at.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "defer",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        defer_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert defer_env.command == "interaction defer"
+        deferred_summary = InteractionSummary.model_validate(defer_env.data)
+        assert deferred_summary.disposition == "OPEN"
+        assert deferred_summary.deferred_at is not None
+
+        # Submit evaluation so sub_phase advances to awaiting_debrief.
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+        # Checkpoint with multiple --open-probe flags.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "checkpoint",
+                "--attempt-id",
+                attempt_id,
+                "--stage",
+                "OVERVIEW",
+                "--summary",
+                "Reviewed unanswered HTTP 304 questions.",
+                "--open-probe",
+                "When does a server emit 304?",
+                "--open-probe",
+                "What role does ETag play?",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        cp_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert cp_env.command == "interaction checkpoint"
+        cp_multi = DebriefCheckpoint.model_validate(cp_env.data)
+        assert cp_multi.attempt_id == attempt_id
+        assert cp_multi.stage == "OVERVIEW"
+        assert cp_multi.open_probes == [
+            "When does a server emit 304?",
+            "What role does ETag play?",
+        ]
+
+        # Checkpoint with omitted --open-probe defaults to [].
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "checkpoint",
+                "--attempt-id",
+                attempt_id,
+                "--stage",
+                "REFLECTION",
+                "--summary",
+                "Learner articulated ETag revalidation cleanly.",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        cp2_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert cp2_env.command == "interaction checkpoint"
+        cp_empty = DebriefCheckpoint.model_validate(cp2_env.data)
+        assert cp_empty.stage == "REFLECTION"
+        assert cp_empty.open_probes == []
+
+        # interaction show reflects updated evaluation and latest checkpoint.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "show",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        final_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert final_env.command == "interaction show"
+        final_detail = InteractionDetail.model_validate(final_env.data)
+        assert final_detail.interaction.sub_phase == "awaiting_debrief"
+        assert final_detail.checkpoint is not None
+        assert final_detail.checkpoint.stage == "REFLECTION"
+        assert final_detail.checkpoint.open_probes == []
+        assert final_detail.evaluation is not None
+        assert final_detail.evaluation.attempt_id == attempt_id
+
+
+@pytest.mark.parametrize("reason", [None, "Taking a break for now"])
+def test_interaction_abandon_and_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reason: str | None,
+) -> None:
+    """interaction abandon supports optional --reason and reopen restores OPEN summary."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, _assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        abandon_argv = [
+            "--socket-path",
+            str(socket_path),
+            "interaction",
+            "abandon",
+            "--attempt-id",
+            attempt_id,
+        ]
+        if reason is not None:
+            abandon_argv.extend(["--reason", reason])
+        abandon_argv.append("--json")
+
+        rc = cli.main(abandon_argv)
+        assert rc == 0
+        abandon_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert abandon_env.command == "interaction abandon"
+        assert abandon_env.data["disposition"] == "ABANDONED"
+        assert abandon_env.data["abandoned_at"] is not None
+        assert abandon_env.data["reason"] == reason
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "reopen",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        reopen_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert reopen_env.command == "interaction reopen"
+        reopened = InteractionSummary.model_validate(reopen_env.data)
+        assert reopened.disposition == "OPEN"
+        assert reopened.sub_phase == "awaiting_evaluation"
+        assert reopened.abandoned_at is None
+
+
+def test_interaction_consolidate_without_observations_and_idempotent_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """consolidate succeeds without --observations and duplicate retry is ALREADY_CONSOLIDATED."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "consolidate",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        first_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert first_env.command == "interaction consolidate"
+        first = ConsolidationResult.model_validate(first_env.data)
+        assert first.attempt_id == attempt_id
+        assert first.assessment_id == assessment_id
+        assert first.status == "CONSOLIDATED"
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "consolidate",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        retry_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert retry_env.command == "interaction consolidate"
+        retry = ConsolidationResult.model_validate(retry_env.data)
+        assert retry.status == "ALREADY_CONSOLIDATED"
+        assert retry.consolidated_at == first.consolidated_at
+
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+def test_interaction_consolidate_with_observations_persists_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    """consolidate with --observations <file|-> commits CONSOLIDATED and persists observations."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        obs_payload: dict[str, Any] = {
+            "observations": [
+                {
+                    "objective_id": objective_id,
+                    "kind": "PRACTICED",
+                    "note": f"Consolidated via {source}",
+                }
+            ]
+        }
+        if source == "file":
+            obs_arg = str(_write_json(tmp_path / "observations.json", obs_payload))
+        else:
+            monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(obs_payload)))
+            obs_arg = "-"
+
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "consolidate",
+                "--attempt-id",
+                attempt_id,
+                "--observations",
+                obs_arg,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert env.command == "interaction consolidate"
+        result = ConsolidationResult.model_validate(env.data)
+        assert result.status == "CONSOLIDATED"
+
+        db_path = tmp_path / "lms.sqlite3"
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT objective_id, kind, note FROM observations"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert rows == [(objective_id, "PRACTICED", f"Consolidated via {source}")]
+
+
+@pytest.mark.parametrize(
+    ("source", "raw_bytes"),
+    [
+        ("stdin", b"{not-valid-json"),
+        ("stdin", b'{"observations": NaN}'),
+        ("stdin", b"\xff\xfe"),
+        ("stdin", b"[]"),
+        ("file", b"{not-valid-json"),
+        ("file", b'{"observations": NaN}'),
+        ("file", b"\xff\xfe"),
+        ("file", b"[]"),
+    ],
+)
+def test_interaction_consolidate_rejects_invalid_observations_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+    raw_bytes: bytes,
+) -> None:
+    """consolidate rejects invalid JSON, NaN, invalid UTF-8, and non-mapping payloads."""
+    socket_path = tmp_path / "unused.sock"
+    if source == "stdin":
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8"))
+        obs_arg = "-"
+    else:
+        obs_path = tmp_path / "bad_obs.json"
+        obs_path.write_bytes(raw_bytes)
+        obs_arg = str(obs_path)
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "interaction",
+            "consolidate",
+            "--attempt-id",
+            "att_any",
+            "--observations",
+            obs_arg,
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "interaction consolidate"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("source", ["stdin", "file"])
+def test_interaction_consolidate_rejects_oversized_observations_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    """consolidate rejects --observations payloads exceeding MAX_FRAME_BYTES locally."""
+    socket_path = tmp_path / "unused.sock"
+    if source == "stdin":
+        buf = _OversizedJsonBuffer(MAX_FRAME_BYTES + 1)
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(buf, encoding="utf-8"))
+        obs_arg = "-"
+    else:
+        obs_path = tmp_path / "oversized_obs.json"
+        with obs_path.open("wb") as handle:
+            handle.write(b'{"data": "')
+            handle.write(b"a" * MAX_FRAME_BYTES)
+            handle.write(b'"}')
+        obs_arg = str(obs_path)
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "interaction",
+            "consolidate",
+            "--attempt-id",
+            "att_any",
+            "--observations",
+            obs_arg,
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "interaction consolidate"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+def test_interaction_consolidate_missing_observations_file_returns_validation_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """consolidate with a missing --observations file returns VALIDATION_ERROR (exit 2)."""
+    socket_path = tmp_path / "unused.sock"
+    missing_path = tmp_path / "does_not_exist.json"
+
+    rc = cli.main(
+        [
+            "--socket-path",
+            str(socket_path),
+            "interaction",
+            "consolidate",
+            "--attempt-id",
+            "att_any",
+            "--observations",
+            str(missing_path),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "interaction consolidate"
+    assert envelope.error.code == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("dir_kind", ["outside", "git_only"])
+def test_mastery_without_workspace_marker_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dir_kind: str,
+) -> None:
+    """mastery outside a workspace or in a .git-only dir exits 9 with WORKSPACE_NOT_FOUND."""
+    target_dir = tmp_path / dir_kind
+    target_dir.mkdir()
+    if dir_kind == "git_only":
+        (target_dir / ".git").mkdir()
+    monkeypatch.chdir(target_dir)
+    socket_path = tmp_path / "unused.sock"
+
+    rc = cli.main(["--socket-path", str(socket_path), "mastery", "--json"])
+    assert rc == 9
+    envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+    assert envelope.cli_schema_version == CLI_SCHEMA_VERSION
+    assert envelope.ok is False
+    assert envelope.command == "mastery"
+    assert envelope.error.code == "WORKSPACE_NOT_FOUND"
+
+
+def test_mastery_workspace_scoping_all_outside_and_unknown_objective(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """mastery excludes OPEN/ABANDONED/observe, supports --all outside ws, rejects unknown obj."""
+    ws_dir = tmp_path / "study"
+    outside_dir = tmp_path / "outside"
+    ws_dir.mkdir()
+    outside_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        # Standalone observe must never produce a mastery row.
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "observe",
+                    "--objective-id",
+                    objective_id,
+                    "--kind",
+                    "EXPLORED",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        # Before consolidation (OPEN): mastery returns empty objectives list.
+        rc = cli.main(["--socket-path", str(socket_path), "mastery", "--json"])
+        assert rc == 0
+        open_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert open_env.command == "mastery"
+        assert open_env.data["scope"] == "workspace"
+        assert open_env.data["workspace_id"] is not None
+        assert open_env.data["objectives"] == []
+
+        # ABANDONED interaction also excluded from mastery.
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "interaction",
+                    "abandon",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        rc = cli.main(["--socket-path", str(socket_path), "mastery", "--json"])
+        assert rc == 0
+        abandoned_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert abandoned_env.data["objectives"] == []
+
+        # Reopen, evaluate, and consolidate so mastery exposes the canonical record.
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "interaction",
+                    "reopen",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "interaction",
+                    "consolidate",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+
+        # Default workspace-scoped mastery inside workspace includes consolidated objective.
+        rc = cli.main(["--socket-path", str(socket_path), "mastery", "--json"])
+        assert rc == 0
+        ws_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert ws_env.command == "mastery"
+        assert ws_env.data["scope"] == "workspace"
+        assert [row["objective_id"] for row in ws_env.data["objectives"]] == [objective_id]
+        assert ws_env.data["objectives"][0]["consolidated_attempt_count"] == 1
+
+        # --all succeeds outside any workspace with scope="all" and workspace_id=None.
+        monkeypatch.chdir(outside_dir)
+        rc = cli.main(["--socket-path", str(socket_path), "mastery", "--all", "--json"])
+        assert rc == 0
+        all_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert all_env.command == "mastery"
+        assert all_env.data["scope"] == "all"
+        assert all_env.data["workspace_id"] is None
+        assert [row["objective_id"] for row in all_env.data["objectives"]] == [objective_id]
+
+        # Unknown --objective-id returns NOT_FOUND (exit 5).
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "mastery",
+                "--all",
+                "--objective-id",
+                "obj_missing",
+                "--json",
+            ]
+        )
+        assert rc == 5
+        err_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert err_env.command == "mastery"
+        assert err_env.error.code == "NOT_FOUND"
+
+
+def test_export_attempt_evaluation_toggle_no_rubric_and_error_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """export omits evaluation by default, includes it on flag, hides rubric, checks errors."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id = _bootstrap_registered_assessment(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys, two_questions=True
+        )
+        # Unknown attempt_id -> NOT_FOUND (exit 5).
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "export",
+                "--attempt-id",
+                "att_missing",
+                "--json",
+            ]
+        )
+        assert rc == 5
+        missing_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert missing_env.command == "export"
+        assert missing_env.error.code == "NOT_FOUND"
+
+        # Start attempt (non-terminal ACTIVE) -> INVALID_STATE_TRANSITION (exit 15).
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "start",
+                    "--assessment-id",
+                    assessment_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        attempt_id = cast(
+            str, CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys)).data["attempt_id"]
+        )
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "export",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 15
+        non_term_env = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert non_term_env.command == "export"
+        assert non_term_env.error.code == "INVALID_STATE_TRANSITION"
+
+        # Close early and submit evaluation.
+        assert (
+            cli.main(
+                [
+                    "--socket-path",
+                    str(socket_path),
+                    "session",
+                    "close-early",
+                    "--attempt-id",
+                    attempt_id,
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+        # Default export omits evaluation and has zero "rubric" key.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "export",
+                "--attempt-id",
+                attempt_id,
+                "--json",
+            ]
+        )
+        assert rc == 0
+        default_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert default_env.command == "export"
+        assert "rubric" not in default_env.data
+        assert default_env.data["evaluation"] is None
+        Attempt.model_validate(default_env.data["attempt"])
+
+        # --include-evaluation includes validated Evaluation and zero "rubric" key.
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "export",
+                "--attempt-id",
+                attempt_id,
+                "--include-evaluation",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        incl_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert incl_env.command == "export"
+        assert "rubric" not in incl_env.data
+        Attempt.model_validate(incl_env.data["attempt"])
+        evaluation = Evaluation.model_validate(incl_env.data["evaluation"])
+        assert evaluation.attempt_id == attempt_id
+
+
+def test_t4_commands_plain_text_output_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Plain-text (non---json) invocation exits 0 for interaction show, mastery, and export."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        _objective_id, _assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+
+        for argv in (
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "show",
+                "--attempt-id",
+                attempt_id,
+            ],
+            ["--socket-path", str(socket_path), "mastery"],
+            [
+                "--socket-path",
+                str(socket_path),
+                "export",
+                "--attempt-id",
+                attempt_id,
+            ],
+        ):
+            rc = cli.main(argv)
+            assert rc == 0
+            captured = capsys.readouterr()
+            assert captured.out.strip()
+            assert captured.err == ""
