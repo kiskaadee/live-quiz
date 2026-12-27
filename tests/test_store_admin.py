@@ -441,13 +441,14 @@ def _assert_ast_isolates_store_and_sqlite3(source: str, *, filename: str) -> Non
     """Assert that source never imports or accesses live_quiz.store or sqlite3."""
     tree = ast.parse(source, filename=filename)
 
-    forbidden_prefixes = ("live_quiz.store", "sqlite3")
-    forbidden_relative_prefixes = ("store",)
+    forbidden_prefixes = ("live_quiz.store", "live_quiz.admin_cli", "sqlite3")
+    forbidden_relative_prefixes = ("store", "admin_cli")
     forbidden_names = {
         "provision_db",
         "migrate_db",
         "backup_db",
         "backup_db_async",
+        "restore_db",
         "inspect_db_health",
         "open_verified_connection",
         "apply_migrations",
@@ -455,6 +456,7 @@ def _assert_ast_isolates_store_and_sqlite3(source: str, *, filename: str) -> Non
         "configure_connection",
         "sqlite3",
         "admin",
+        "admin_cli",
         "store",
     }
 
@@ -497,10 +499,16 @@ def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
     "snippet",
     [
         "from live_quiz import store",
+        "from live_quiz import admin_cli",
+        "from live_quiz.admin_cli import main",
         "from . import store",
+        "from . import admin_cli",
         "from .store import health",
         "from .store.admin import migrate_db",
+        "from .admin_cli import main",
+        "from . import restore_db",
         "live_quiz.store.apply_migrations()",
+        "live_quiz.admin_cli.main()",
         "from . import reconcile_startup_attempts",
         "from . import configure_connection",
     ],
@@ -701,3 +709,65 @@ def test_restore_db_rejects_directory_as_backup_path(tmp_path: Path) -> None:
 
     assert exc_info.value.code == "MISSING_OR_LOCKED"
     assert not db_path.exists()
+
+
+def test_restore_db_removes_stale_wal_and_shm_sidecars(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-restored")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-stale")
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    wal_path.write_bytes(b"stale-wal-bytes")
+    shm_path.write_bytes(b"stale-shm-bytes")
+
+    version = restore_db(backup_path, db_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert not wal_path.exists()
+    assert not shm_path.exists()
+    assert _list_workspace_ids(db_path) == ["ws-restored"]
+
+
+def test_restore_db_succeeds_over_corrupt_live_db_with_forensic_copy(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-good")
+    backup_db(db_path, backup_path)
+
+    corrupt_bytes = _create_corrupt_file(db_path)
+    wal_path = Path(f"{db_path}-wal")
+    wal_path.write_bytes(b"stale-corrupt-wal")
+
+    version = restore_db(backup_path, db_path, pre_restore_backup_dir=pre_restore_dir)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert inspect_db_health(db_path).ok is True
+    assert _list_workspace_ids(db_path) == ["ws-good"]
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    forensic_copies = list(pre_restore_dir.glob("*-pre-restore-corrupt-*.sqlite3"))
+    assert len(forensic_copies) == 1
+    assert forensic_copies[0].read_bytes() == corrupt_bytes
+    if os.name == "posix":
+        assert stat.S_IMODE(forensic_copies[0].stat().st_mode) == 0o600
+
+
+def test_restore_db_self_restore_preserves_data(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-self")
+
+    version = restore_db(db_path, db_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert inspect_db_health(db_path).ok is True
+    assert _list_workspace_ids(db_path) == ["ws-self"]
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600

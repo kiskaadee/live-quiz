@@ -1,23 +1,33 @@
-"""Red tests for the standalone operator CLI ``live_quiz.admin_cli`` (lmsd-admin)."""
+"""Tests for the standalone operator CLI ``live_quiz.admin_cli`` (lmsd-admin)."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 from live_quiz import admin_cli, cli
-from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
-from live_quiz.store.admin import inspect_db_health, provision_db
+from live_quiz.schemas.cli_contracts import CliErrorCode
+from live_quiz.store.admin import backup_db, inspect_db_health, provision_db
 from live_quiz.store.schema import CURRENT_SCHEMA_VERSION
 
 _ADMIN_COMMANDS = frozenset({"provision", "migrate", "backup", "restore", "health"})
+
+_EXPECTED_EXIT_CODES: dict[str, int] = {
+    "NOT_PROVISIONED": 10,
+    "MISSING_OR_LOCKED": 11,
+    "CORRUPT": 12,
+    "MIGRATION_REQUIRED": 13,
+    "UNSUPPORTED_SCHEMA": 14,
+}
 
 
 def _parse_json_stdout(stdout: str) -> dict[str, Any]:
@@ -80,22 +90,10 @@ def _posix_mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def _subcommand_names(parser: argparse.ArgumentParser) -> set[str]:
-    names: set[str] = set()
-    actions: Any = getattr(parser, "_actions", ())
-    for action in cast(list[Any], actions):
-        choices: Any = getattr(action, "choices", None)
-        if isinstance(choices, dict):
-            names.update(str(key) for key in cast(dict[Any, Any], choices))
-    return names
-
-
 def test_learningctl_exposes_no_admin_subcommands() -> None:
     """AC-SVC-08: learningctl must not expose operator DB admin commands."""
-    parser = cli.build_parser()
-    exposed = _subcommand_names(parser)
-    overlap = exposed & _ADMIN_COMMANDS
-    assert overlap == set(), f"learningctl must not expose admin commands: {sorted(overlap)}"
+    for cmd in sorted(_ADMIN_COMMANDS):
+        assert cli.main([cmd]) == 2, f"learningctl accepted admin command: {cmd}"
 
 
 def test_provision_creates_private_db_and_emits_json(
@@ -149,7 +147,7 @@ def test_provision_fails_closed_on_corrupt_db(
     exit_code = admin_cli.main(["--json", "provision", "--db-path", str(db_path)])
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("CORRUPT")
+    assert exit_code == 12
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     assert payload["command"] == "provision"
@@ -169,7 +167,7 @@ def test_provision_fails_closed_on_unsupported_schema(
     exit_code = admin_cli.main(["--json", "provision", "--db-path", str(db_path)])
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("UNSUPPORTED_SCHEMA")
+    assert exit_code == 14
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     error = cast(dict[str, Any], payload["error"])
@@ -214,7 +212,11 @@ def test_health_reports_all_five_failure_classes(
     capsys: pytest.CaptureFixture[str],
     expected_code: CliErrorCode,
 ) -> None:
-    db_path = tmp_path / f"{expected_code.lower()}.sqlite3"
+    db_path = (
+        tmp_path / "nested" / "not_provisioned.sqlite3"
+        if expected_code == "NOT_PROVISIONED"
+        else tmp_path / f"{expected_code.lower()}.sqlite3"
+    )
     if expected_code == "NOT_PROVISIONED":
         pass
     elif expected_code == "MISSING_OR_LOCKED":
@@ -229,7 +231,7 @@ def test_health_reports_all_five_failure_classes(
     exit_code = admin_cli.main(["--json", "health", "--db-path", str(db_path)])
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error(expected_code)
+    assert exit_code == _EXPECTED_EXIT_CODES[expected_code]
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     assert payload["command"] == "health"
@@ -238,6 +240,7 @@ def test_health_reports_all_five_failure_classes(
     assert isinstance(error["message"], str) and error["message"]
     if expected_code == "NOT_PROVISIONED":
         assert not db_path.exists()
+        assert not db_path.parent.exists()
 
 
 def test_migrate_outdated_db_creates_verified_backup(
@@ -305,20 +308,19 @@ def test_migrate_fails_closed_on_invalid_states(
     exit_code = admin_cli.main(["--json", "migrate", "--db-path", str(db_path)])
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error(expected_code)
+    assert exit_code == _EXPECTED_EXIT_CODES[expected_code]
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     error = cast(dict[str, Any], payload["error"])
     assert error["code"] == expected_code
 
 
-def test_backup_and_restore_round_trip_with_safety_backup(
+def test_backup_creates_verified_private_copy(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     db_path = tmp_path / "live.sqlite3"
     backup_path = tmp_path / "backups" / "snapshot.sqlite3"
-    safety_dir = tmp_path / "safety"
     provision_db(db_path)
     _create_sentinel_table(db_path, "before")
 
@@ -334,6 +336,19 @@ def test_backup_and_restore_round_trip_with_safety_backup(
     if os.name == "posix":
         assert _posix_mode(backup_path) == 0o600
     assert _quick_check(backup_path) == [("ok",)]
+    assert _read_sentinel(backup_path) == "before"
+
+
+def test_restore_replaces_db_with_safety_backup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "live.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    safety_dir = tmp_path / "safety"
+    provision_db(db_path)
+    _create_sentinel_table(db_path, "before")
+    backup_db(db_path, backup_path)
 
     _create_sentinel_table(db_path, "after")
 
@@ -364,6 +379,73 @@ def test_backup_and_restore_round_trip_with_safety_backup(
     assert _read_sentinel(safety_backups[0]) == "after"
 
 
+def test_restore_over_corrupt_live_db_saves_forensic_copy(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "live.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _create_sentinel_table(db_path, "good")
+    backup_db(db_path, backup_path)
+
+    corrupt_bytes = b"corrupt live db payload"
+    db_path.write_bytes(corrupt_bytes)
+    Path(f"{db_path}-wal").write_bytes(b"stale-wal")
+
+    exit_code = admin_cli.main(
+        [
+            "--json",
+            "restore",
+            "--backup-path",
+            str(backup_path),
+            "--db-path",
+            str(db_path),
+            "--pre-restore-backup-dir",
+            str(pre_restore_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is True
+    assert payload["command"] == "restore"
+    assert _read_sentinel(db_path) == "good"
+    if os.name == "posix":
+        assert _posix_mode(db_path) == 0o600
+
+    forensic_copies = list(pre_restore_dir.glob("*-pre-restore-corrupt-*.sqlite3"))
+    assert len(forensic_copies) == 1
+    assert forensic_copies[0].read_bytes() == corrupt_bytes
+    if os.name == "posix":
+        assert _posix_mode(forensic_copies[0]) == 0o600
+
+
+def test_backup_allows_migration_required_v0_db(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "v0.sqlite3"
+    backup_path = tmp_path / "backups" / "v0-backup.sqlite3"
+    _create_empty_db_with_version(db_path, 0)
+
+    exit_code = admin_cli.main(
+        ["--json", "backup", "--db-path", str(db_path), "--dest", str(backup_path)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is True
+    assert backup_path.exists()
+    if os.name == "posix":
+        assert _posix_mode(backup_path) == 0o600
+    assert _quick_check(backup_path) == [("ok",)]
+    assert _user_version(backup_path) == 0
+
+
 def test_restore_rejects_corrupt_backup_and_preserves_live_db(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -386,7 +468,7 @@ def test_restore_rejects_corrupt_backup_and_preserves_live_db(
     )
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("CORRUPT")
+    assert exit_code == 12
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     assert payload["command"] == "restore"
@@ -416,7 +498,7 @@ def test_restore_rejects_missing_backup_and_preserves_live_db(
     )
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("NOT_PROVISIONED")
+    assert exit_code == 10
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     error = cast(dict[str, Any], payload["error"])
@@ -436,7 +518,7 @@ def test_backup_fails_closed_on_missing_source_db(
     )
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("NOT_PROVISIONED")
+    assert exit_code == 10
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     assert payload["command"] == "backup"
@@ -458,7 +540,7 @@ def test_backup_fails_closed_on_corrupt_source_db(
     )
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("CORRUPT")
+    assert exit_code == 12
     payload = _parse_json_stdout(captured.out)
     assert payload["ok"] is False
     error = cast(dict[str, Any], payload["error"])
@@ -478,18 +560,28 @@ def test_plain_text_output_mode_succeeds(
     assert str(CURRENT_SCHEMA_VERSION) in prov_out
     assert str(db_path) in prov_out
 
+    assert admin_cli.main(["migrate", "--db-path", str(db_path)]) == 0
+    migrate_out = capsys.readouterr().out
+    assert str(CURRENT_SCHEMA_VERSION) in migrate_out
+    assert str(db_path) in migrate_out
+
     assert admin_cli.main(["health", "--db-path", str(db_path)]) == 0
     health_out = capsys.readouterr().out
-    assert health_out.strip()
+    assert "healthy" in health_out.lower()
+    assert str(CURRENT_SCHEMA_VERSION) in health_out
+    assert str(db_path) in health_out
 
     assert admin_cli.main(["backup", "--db-path", str(db_path), "--dest", str(backup_path)]) == 0
-    assert capsys.readouterr().out.strip()
+    backup_out = capsys.readouterr().out
+    assert str(backup_path) in backup_out
 
     assert (
         admin_cli.main(["restore", "--backup-path", str(backup_path), "--db-path", str(db_path)])
         == 0
     )
-    assert capsys.readouterr().out.strip()
+    restore_out = capsys.readouterr().out
+    assert str(db_path) in restore_out
+    assert str(CURRENT_SCHEMA_VERSION) in restore_out
 
 
 def test_plain_text_error_emits_to_stderr(
@@ -501,5 +593,57 @@ def test_plain_text_error_emits_to_stderr(
     exit_code = admin_cli.main(["health", "--db-path", str(missing_db)])
     captured = capsys.readouterr()
 
-    assert exit_code == exit_code_for_error("NOT_PROVISIONED")
+    assert exit_code == 10
     assert "NOT_PROVISIONED" in captured.err
+
+
+def test_json_flag_after_subcommand(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    provision_db(db_path)
+
+    exit_code = admin_cli.main(["health", "--json", "--db-path", str(db_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is True
+    assert "cli_schema_version" in payload
+
+
+def test_invalid_flag_error_handling(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        admin_cli.main(["health", "--bogus-flag"])
+    plain_captured = capsys.readouterr()
+    assert exc_info.value.code == 2
+    assert plain_captured.err.strip()
+
+    json_exit = admin_cli.main(["health", "--json", "--bogus-flag"])
+    json_captured = capsys.readouterr()
+    assert json_exit == 2
+    payload = _parse_json_stdout(json_captured.out)
+    assert payload["ok"] is False
+    error = cast(dict[str, Any], payload["error"])
+    assert error["code"] == "VALIDATION_ERROR"
+
+
+def test_lmsd_admin_subprocess_smoke(tmp_path: Path) -> None:
+    exe = shutil.which("lmsd-admin") or str(Path(sys.executable).parent / "lmsd-admin")
+    db_path = tmp_path / "smoke.sqlite3"
+
+    result = subprocess.run(
+        [exe, "--json", "provision", "--db-path", str(db_path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert result.stderr == ""
+    payload = _parse_json_stdout(result.stdout)
+    assert payload["ok"] is True
+    assert payload["command"] == "provision"
