@@ -59,9 +59,6 @@ export function App() {
           });
         } else if (err.status === 409) {
           setBanner({ kind: "warning", text: err.message });
-          if (err.message.toLowerCase().includes("timed out")) {
-            setTerminalStatus("TIMED_OUT");
-          }
         } else {
           setBanner({ kind: "error", text: err.message });
         }
@@ -157,14 +154,12 @@ export function App() {
           });
         } else if (err instanceof ApiError && err.status === 409) {
           setBanner({ kind: "warning", text: err.message });
-          if (err.message.toLowerCase().includes("timed out")) {
-            setTerminalStatus("TIMED_OUT");
-          }
+          void loadSession();
         }
         throw err;
       }
     },
-    [],
+    [loadSession],
   );
 
   const handlePause = async () => {

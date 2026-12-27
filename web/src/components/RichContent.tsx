@@ -9,8 +9,8 @@ interface RichContentProps {
   className?: string;
 }
 
-type Segment =
-  | { kind: "markdown"; value: string }
+type RenderedSegment =
+  | { kind: "markdown"; html: string }
   | { kind: "mermaid"; value: string };
 
 const HTML_FORBID_TAGS = ["script", "iframe", "object", "embed", "style"];
@@ -46,8 +46,14 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function splitMermaidSegments(source: string): Segment[] {
-  const segments: Segment[] = [];
+function splitMermaidSegments(source: string): Array<
+  | { kind: "markdown"; value: string }
+  | { kind: "mermaid"; value: string }
+> {
+  const segments: Array<
+    | { kind: "markdown"; value: string }
+    | { kind: "mermaid"; value: string }
+  > = [];
   const pattern = /```mermaid[^\S\r\n]*\r?\n([\s\S]*?)```/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -69,35 +75,46 @@ function splitMermaidSegments(source: string): Segment[] {
   return segments;
 }
 
+function makeUniquePrefix(source: string): string {
+  let prefix = "";
+  do {
+    prefix = `LQTOKEN${Math.random().toString(36).slice(2, 10)}`;
+  } while (source.includes(prefix));
+  return prefix;
+}
+
 function renderMarkdownWithMath(source: string): string {
   const mathTokens: Array<{ expr: string; displayMode: boolean }> = [];
   const protectedCode: string[] = [];
+  const prefix = makeUniquePrefix(source);
+  const codePattern = new RegExp(`${prefix}CODE(\\d+)END`, "g");
+  const mathPattern = new RegExp(`${prefix}MATH(\\d+)END`, "g");
 
   // Preserve fenced code blocks and inline code spans before extracting math delimiters.
   let working = source.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
     const idx = protectedCode.length;
     protectedCode.push(match);
-    return `@@CODE_SPAN_${idx}@@`;
+    return `${prefix}CODE${idx}END`;
   });
 
   // Extract display math ($$...$$) before inline math ($...$).
   working = working.replace(/\$\$([\s\S]+?)\$\$/g, (_match, expr: string) => {
     const idx = mathTokens.length;
     mathTokens.push({ expr: expr.trim(), displayMode: true });
-    return `@@MATH_TOKEN_${idx}@@`;
+    return `${prefix}MATH${idx}END`;
   });
 
   working = working.replace(
     /(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$)/g,
-    (_match, prefix: string, expr: string) => {
+    (_match, leading: string, expr: string) => {
       const idx = mathTokens.length;
       mathTokens.push({ expr: expr.trim(), displayMode: false });
-      return `${prefix}@@MATH_TOKEN_${idx}@@`;
+      return `${leading}${prefix}MATH${idx}END`;
     },
   );
 
   // Restore code segments prior to Markdown parsing.
-  working = working.replace(/@@CODE_SPAN_(\d+)@@/g, (_match, rawIdx: string) => {
+  working = working.replace(codePattern, (_match, rawIdx: string) => {
     return protectedCode[Number(rawIdx)] ?? "";
   });
 
@@ -123,7 +140,7 @@ function renderMarkdownWithMath(source: string): string {
 
   // Why: render KaTeX with trust: false (disabling \href, \url, \htmlClass, etc.)
   // and sanitize the rendered markup before inserting it into the DOM (AC-SEC-06).
-  sanitized = sanitized.replace(/@@MATH_TOKEN_(\d+)@@/g, (_match, rawIdx: string) => {
+  sanitized = sanitized.replace(mathPattern, (_match, rawIdx: string) => {
     const token = mathTokens[Number(rawIdx)];
     if (!token) {
       return "";
@@ -197,7 +214,15 @@ function MermaidDiagram({ code }: { code: string }) {
 }
 
 export function RichContent({ content, className }: RichContentProps) {
-  const segments = useMemo(() => splitMermaidSegments(content), [content]);
+  const segments = useMemo<RenderedSegment[]>(
+    () =>
+      splitMermaidSegments(content).map((segment) =>
+        segment.kind === "mermaid"
+          ? segment
+          : { kind: "markdown", html: renderMarkdownWithMath(segment.value) },
+      ),
+    [content],
+  );
 
   return (
     <div
@@ -208,12 +233,11 @@ export function RichContent({ content, className }: RichContentProps) {
         if (segment.kind === "mermaid") {
           return <MermaidDiagram key={index} code={segment.value} />;
         }
-        const html = renderMarkdownWithMath(segment.value);
         return (
           <div
             key={index}
             className="rich-markdown"
-            dangerouslySetInnerHTML={{ __html: html }}
+            dangerouslySetInnerHTML={{ __html: segment.html }}
           />
         );
       })}

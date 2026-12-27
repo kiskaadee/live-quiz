@@ -109,14 +109,34 @@ export function QuestionCard({
   const autosaveTimerRef = useRef<number | null>(null);
   const statusRef = useRef<ResponseStatus>(initialStatus);
   statusRef.current = status;
+  const sessionLockedRef = useRef(sessionLocked);
+  sessionLockedRef.current = sessionLocked;
 
-  // Sync external status updates (e.g., after visibility resync).
+  const clearAutosaveTimer = () => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  };
+
+  // Sync external status updates (e.g., after visibility resync), without
+  // clobbering an in-flight local draft awaiting debounced autosave.
   useEffect(() => {
     setStatus(initialStatus);
-    if (initialPayload !== null && initialPayload !== undefined) {
+    if (
+      autosaveTimerRef.current === null &&
+      initialPayload !== null &&
+      initialPayload !== undefined
+    ) {
       setPayload(initialPayload);
     }
   }, [initialStatus, initialPayload]);
+
+  useEffect(() => {
+    if (sessionLocked) {
+      clearAutosaveTimer();
+    }
+  }, [sessionLocked]);
 
   useEffect(() => {
     return () => {
@@ -125,13 +145,6 @@ export function QuestionCard({
       }
     };
   }, []);
-
-  const clearAutosaveTimer = () => {
-    if (autosaveTimerRef.current !== null) {
-      window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-  };
 
   const scheduleDraftAutosave = (nextPayload: ResponsePayload) => {
     clearAutosaveTimer();
@@ -143,7 +156,7 @@ export function QuestionCard({
     setSaveMessage("Saving draft...");
     autosaveTimerRef.current = window.setTimeout(() => {
       autosaveTimerRef.current = null;
-      if (statusRef.current === "SUBMITTED" || sessionLocked) {
+      if (statusRef.current === "SUBMITTED" || sessionLockedRef.current) {
         return;
       }
       setSaving(true);
