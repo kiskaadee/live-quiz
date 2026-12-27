@@ -1264,3 +1264,597 @@ def test_write_transaction_rejects_nested_transaction(db_conn: sqlite3.Connectio
         ("ws-outer",),
     ).fetchone()
     assert row_after is None
+
+
+# --- interaction.* / mastery.query / export.attempt IPC dispatch (T3 Red) ---
+
+
+class _FakeWallClock:
+    """Deterministic mutable ISO-8601 UTC wall clock."""
+
+    def __init__(self, initial: str = FIXED_TIME) -> None:
+        self.now = initial
+
+    def __call__(self) -> str:
+        return self.now
+
+
+def _start_and_close_attempt(
+    svc: CoreService,
+    *,
+    workspace_id: str,
+    assessment_id: str,
+    mono: _FakeMonoClock,
+    elapsed_seconds: int = 10,
+) -> str:
+    started = svc.dispatch(
+        _make_request(
+            "session.start",
+            {"workspace_id": workspace_id, "assessment_id": assessment_id},
+        )
+    )
+    attempt_id: str = started["attempt_id"]
+    mono.advance_seconds(elapsed_seconds)
+    svc.dispatch(_make_request("session.close_early", {"attempt_id": attempt_id}))
+    return attempt_id
+
+
+def test_core_service_exposes_interaction_mastery_export_properties(
+    service: CoreService,
+) -> None:
+    from live_quiz.services.export import ExportService
+    from live_quiz.services.interaction import InteractionService
+    from live_quiz.services.mastery import MasteryService
+
+    assert isinstance(service.interaction_service, InteractionService)
+    assert isinstance(service.mastery_service, MasteryService)
+    assert isinstance(service.export_service, ExportService)
+
+
+def test_interaction_show_ipc_returns_detail_before_and_after_evaluation(
+    db_conn: sqlite3.Connection,
+) -> None:
+    from live_quiz.schemas.cli_contracts import InteractionDetail
+
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    before_raw = svc.dispatch(_make_request("interaction.show", {"attempt_id": attempt_id}))
+    before = InteractionDetail.model_validate(before_raw)
+    assert before.interaction.attempt_id == attempt_id
+    assert before.interaction.disposition == "OPEN"
+    assert before.interaction.sub_phase == "awaiting_evaluation"
+    assert before.checkpoint is None
+    assert before.evaluation is None
+
+    evaluation = _make_evaluation(
+        attempt_id=attempt_id, assessment_id=asmt_id, objective_id=obj_id
+    )
+    svc.dispatch(
+        _make_request("evaluate.submit", {"attempt_id": attempt_id, "evaluation": evaluation})
+    )
+
+    after_raw = svc.dispatch(_make_request("interaction.show", {"attempt_id": attempt_id}))
+    after = InteractionDetail.model_validate(after_raw)
+    assert after.interaction.attempt_id == attempt_id
+    assert after.interaction.disposition == "OPEN"
+    assert after.interaction.sub_phase == "awaiting_debrief"
+    assert after.evaluation is not None
+    assert after.evaluation.attempt_id == attempt_id
+
+
+def test_interaction_defer_ipc_sets_deferred_at_and_status_reflects_it(
+    db_conn: sqlite3.Connection,
+) -> None:
+    """AC-PER-02: interaction.defer sets deferred_at while keeping disposition OPEN."""
+    from live_quiz.schemas.cli_contracts import InteractionSummary
+
+    defer_time = "2026-12-25T16:05:00Z"
+    wall = _FakeWallClock(FIXED_TIME)
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=wall, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    wall.now = defer_time
+    deferred_raw = svc.dispatch(_make_request("interaction.defer", {"attempt_id": attempt_id}))
+    deferred = InteractionSummary.model_validate(deferred_raw)
+    assert deferred.attempt_id == attempt_id
+    assert deferred.disposition == "OPEN"
+    assert deferred.deferred_at == defer_time
+    assert deferred.abandoned_at is None
+
+    status_payload = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"workspace_id": ws_id}))
+    )
+    assert len(status_payload.interactions) == 1
+    assert status_payload.interactions[0].attempt_id == attempt_id
+    assert status_payload.interactions[0].disposition == "OPEN"
+    assert status_payload.interactions[0].deferred_at == defer_time
+
+
+def test_interaction_checkpoint_ipc_saves_probes_and_defaults_omitted(
+    db_conn: sqlite3.Connection,
+) -> None:
+    from live_quiz.schemas.cli_contracts import DebriefCheckpoint, InteractionDetail
+
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    first_raw = svc.dispatch(
+        _make_request(
+            "interaction.checkpoint",
+            {
+                "attempt_id": attempt_id,
+                "stage": "OVERVIEW",
+                "summary": "Reviewed missed caching item.",
+                "open_probes": ["Compare 304 vs 200", "Explain ETag header"],
+            },
+        )
+    )
+    first = DebriefCheckpoint.model_validate(first_raw)
+    assert first.attempt_id == attempt_id
+    assert first.stage == "OVERVIEW"
+    assert first.summary == "Reviewed missed caching item."
+    assert first.open_probes == ["Compare 304 vs 200", "Explain ETag header"]
+
+    second_raw = svc.dispatch(
+        _make_request(
+            "interaction.checkpoint",
+            {
+                "attempt_id": attempt_id,
+                "stage": "REFLECTION",
+                "summary": "Learner articulated conditional GET flow.",
+            },
+        )
+    )
+    second = DebriefCheckpoint.model_validate(second_raw)
+    assert second.attempt_id == attempt_id
+    assert second.stage == "REFLECTION"
+    assert second.open_probes == []
+
+    detail = InteractionDetail.model_validate(
+        svc.dispatch(_make_request("interaction.show", {"attempt_id": attempt_id}))
+    )
+    assert detail.checkpoint is not None
+    assert detail.checkpoint.stage == "REFLECTION"
+    assert detail.checkpoint.open_probes == []
+
+
+@pytest.mark.parametrize(
+    "bad_probes",
+    ["not-a-list", 123, {"a": 1}, [123], ["   "]],
+    ids=["string", "int", "dict", "non_str_entry", "blank_str_entry"],
+)
+def test_interaction_checkpoint_ipc_rejects_invalid_open_probes(
+    db_conn: sqlite3.Connection,
+    bad_probes: Any,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        svc.dispatch(
+            _make_request(
+                "interaction.checkpoint",
+                {
+                    "attempt_id": attempt_id,
+                    "stage": "OVERVIEW",
+                    "summary": "Valid summary.",
+                    "open_probes": bad_probes,
+                },
+            )
+        )
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert "unknown ipc method" not in exc_info.value.message.lower()
+
+
+def test_interaction_abandon_and_reopen_ipc_visibility_in_status(
+    db_conn: sqlite3.Connection,
+) -> None:
+    """AC-PER-03: ABANDONED is hidden in default and all-scoped status unless requested."""
+    from live_quiz.schemas.cli_contracts import InteractionSummary
+
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+    attempt_with_reason = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    abandoned = svc.dispatch(
+        _make_request(
+            "interaction.abandon",
+            {"attempt_id": attempt_with_reason, "reason": "Switching focus topic"},
+        )
+    )
+    assert abandoned["attempt_id"] == attempt_with_reason
+    assert abandoned["disposition"] == "ABANDONED"
+    assert abandoned["abandoned_at"] is not None
+    assert abandoned["reason"] == "Switching focus topic"
+
+    default_ws = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"workspace_id": ws_id}))
+    )
+    assert default_ws.interactions == []
+
+    default_all = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"all": True}))
+    )
+    assert default_all.interactions == []
+
+    included_ws = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"workspace_id": ws_id, "include_abandoned": True}))
+    )
+    assert len(included_ws.interactions) == 1
+    assert included_ws.interactions[0].attempt_id == attempt_with_reason
+    assert included_ws.interactions[0].disposition == "ABANDONED"
+    assert included_ws.interactions[0].abandoned_at is not None
+
+    included_all = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"all": True, "include_abandoned": True}))
+    )
+    assert [i.attempt_id for i in included_all.interactions] == [attempt_with_reason]
+
+    reopened_raw = svc.dispatch(
+        _make_request("interaction.reopen", {"attempt_id": attempt_with_reason})
+    )
+    reopened = InteractionSummary.model_validate(reopened_raw)
+    assert reopened.attempt_id == attempt_with_reason
+    assert reopened.disposition == "OPEN"
+    assert reopened.abandoned_at is None
+    assert reopened.deferred_at is None
+
+    restored = StatusPayload.model_validate(
+        svc.dispatch(_make_request("status", {"workspace_id": ws_id}))
+    )
+    assert [i.attempt_id for i in restored.interactions] == [attempt_with_reason]
+    assert restored.interactions[0].disposition == "OPEN"
+
+    # Abandon without reason
+    attempt_no_reason = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+    abandoned_no_reason = svc.dispatch(
+        _make_request("interaction.abandon", {"attempt_id": attempt_no_reason})
+    )
+    assert abandoned_no_reason["attempt_id"] == attempt_no_reason
+    assert abandoned_no_reason["disposition"] == "ABANDONED"
+    assert abandoned_no_reason["abandoned_at"] is not None
+    assert abandoned_no_reason["reason"] is None
+
+
+def test_interaction_consolidate_ipc_commits_with_observations_and_is_idempotent(
+    db_conn: sqlite3.Connection,
+) -> None:
+    from live_quiz.schemas.cli_contracts import ConsolidationResult
+
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+    evaluation = _make_evaluation(
+        attempt_id=attempt_id, assessment_id=asmt_id, objective_id=obj_id
+    )
+    svc.dispatch(
+        _make_request("evaluate.submit", {"attempt_id": attempt_id, "evaluation": evaluation})
+    )
+
+    obs_payload = {
+        "observations": [
+            {
+                "objective_id": obj_id,
+                "kind": "PRACTICED",
+                "note": "Discussed HTTP 304 during debrief.",
+            }
+        ]
+    }
+    first_raw = svc.dispatch(
+        _make_request(
+            "interaction.consolidate",
+            {"attempt_id": attempt_id, "observations": obs_payload},
+        )
+    )
+    first = ConsolidationResult.model_validate(first_raw)
+    assert first.attempt_id == attempt_id
+    assert first.assessment_id == asmt_id
+    assert first.status == "CONSOLIDATED"
+    assert first.consolidated_at == FIXED_TIME
+    assert db_conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+
+    retry_raw = svc.dispatch(
+        _make_request(
+            "interaction.consolidate",
+            {"attempt_id": attempt_id, "observations": obs_payload},
+        )
+    )
+    retry = ConsolidationResult.model_validate(retry_raw)
+    assert retry.attempt_id == attempt_id
+    assert retry.status == "ALREADY_CONSOLIDATED"
+    assert retry.consolidated_at == first.consolidated_at
+    assert db_conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_observations",
+    [["not-a-dict"], "not-a-dict", 42, True],
+    ids=["list", "string", "int", "bool"],
+)
+def test_interaction_consolidate_ipc_rejects_non_dict_observations(
+    db_conn: sqlite3.Connection,
+    bad_observations: Any,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+    evaluation = _make_evaluation(
+        attempt_id=attempt_id, assessment_id=asmt_id, objective_id=obj_id
+    )
+    svc.dispatch(
+        _make_request("evaluate.submit", {"attempt_id": attempt_id, "evaluation": evaluation})
+    )
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        svc.dispatch(
+            _make_request(
+                "interaction.consolidate",
+                {"attempt_id": attempt_id, "observations": bad_observations},
+            )
+        )
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert "unknown ipc method" not in exc_info.value.message.lower()
+
+
+def test_mastery_query_ipc_scopes_filters_and_excludes_unconsolidated(
+    db_conn: sqlite3.Connection,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_a = _init_workspace(svc, root_path="/ws/a", name="a")["workspace_id"]
+    ws_b = _init_workspace(svc, root_path="/ws/b", name="b")["workspace_id"]
+    obj_a = _add_objective(svc, title="Objective A", evidence="Evidence A")["objective_id"]
+    obj_b = _add_objective(svc, title="Objective B", evidence="Evidence B")["objective_id"]
+    asmt_a = _register_assessment(svc, ws_a, obj_a, title="Quiz A")["assessment_id"]
+    asmt_b = _register_assessment(svc, ws_b, obj_b, title="Quiz B")["assessment_id"]
+
+    # Consolidated in ws_a for obj_a
+    att_a_cons = _start_and_close_attempt(
+        svc, workspace_id=ws_a, assessment_id=asmt_a, mono=mono
+    )
+    svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {
+                "attempt_id": att_a_cons,
+                "evaluation": _make_evaluation(
+                    attempt_id=att_a_cons, assessment_id=asmt_a, objective_id=obj_a
+                ),
+            },
+        )
+    )
+    svc.dispatch(_make_request("interaction.consolidate", {"attempt_id": att_a_cons}))
+
+    # OPEN evaluated in ws_a (must be excluded)
+    att_a_open = _start_and_close_attempt(
+        svc, workspace_id=ws_a, assessment_id=asmt_a, mono=mono
+    )
+    svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {
+                "attempt_id": att_a_open,
+                "evaluation": _make_evaluation(
+                    attempt_id=att_a_open, assessment_id=asmt_a, objective_id=obj_a
+                ),
+            },
+        )
+    )
+
+    # ABANDONED evaluated in ws_a (must be excluded)
+    att_a_abandoned = _start_and_close_attempt(
+        svc, workspace_id=ws_a, assessment_id=asmt_a, mono=mono
+    )
+    svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {
+                "attempt_id": att_a_abandoned,
+                "evaluation": _make_evaluation(
+                    attempt_id=att_a_abandoned, assessment_id=asmt_a, objective_id=obj_a
+                ),
+            },
+        )
+    )
+    svc.dispatch(_make_request("interaction.abandon", {"attempt_id": att_a_abandoned}))
+
+    # Standalone observation in ws_a (must be excluded)
+    svc.dispatch(
+        _make_request(
+            "observe",
+            {"workspace_id": ws_a, "objective_id": obj_a, "kind": "EXPLORED"},
+        )
+    )
+
+    # Consolidated in ws_b for obj_b
+    att_b_cons = _start_and_close_attempt(
+        svc, workspace_id=ws_b, assessment_id=asmt_b, mono=mono
+    )
+    svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {
+                "attempt_id": att_b_cons,
+                "evaluation": _make_evaluation(
+                    attempt_id=att_b_cons, assessment_id=asmt_b, objective_id=obj_b
+                ),
+            },
+        )
+    )
+    svc.dispatch(_make_request("interaction.consolidate", {"attempt_id": att_b_cons}))
+
+    ws_scoped = svc.dispatch(
+        _make_request(
+            "mastery.query",
+            {"scope": "workspace", "workspace_id": ws_a, "objective_id": None},
+        )
+    )
+    assert ws_scoped["scope"] == "workspace"
+    assert ws_scoped["workspace_id"] == ws_a
+    assert [o["objective_id"] for o in ws_scoped["objectives"]] == [obj_a]
+    assert ws_scoped["objectives"][0]["consolidated_attempt_count"] == 1
+    assert [e["attempt_id"] for e in ws_scoped["objectives"][0]["evidence_history"]] == [att_a_cons]
+
+    all_scoped = svc.dispatch(
+        _make_request(
+            "mastery.query",
+            {"scope": "all", "workspace_id": None, "objective_id": None},
+        )
+    )
+    assert all_scoped["scope"] == "all"
+    assert all_scoped["workspace_id"] is None
+    assert {o["objective_id"] for o in all_scoped["objectives"]} == {obj_a, obj_b}
+
+    filtered = svc.dispatch(
+        _make_request(
+            "mastery.query",
+            {"scope": "all", "workspace_id": None, "objective_id": obj_b},
+        )
+    )
+    assert [o["objective_id"] for o in filtered["objectives"]] == [obj_b]
+    assert [e["attempt_id"] for e in filtered["objectives"][0]["evidence_history"]] == [att_b_cons]
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        svc.dispatch(
+            _make_request(
+                "mastery.query",
+                {"scope": "all", "workspace_id": None, "objective_id": "obj-missing"},
+            )
+        )
+    assert exc_info.value.code == "NOT_FOUND"
+    assert exc_info.value.exit_code == 5
+
+
+def test_export_attempt_ipc_defaults_and_omits_rubric(
+    db_conn: sqlite3.Connection,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+    svc.dispatch(
+        _make_request(
+            "evaluate.submit",
+            {
+                "attempt_id": attempt_id,
+                "evaluation": _make_evaluation(
+                    attempt_id=attempt_id, assessment_id=asmt_id, objective_id=obj_id
+                ),
+            },
+        )
+    )
+
+    default_export = svc.dispatch(_make_request("export.attempt", {"attempt_id": attempt_id}))
+    assert set(default_export.keys()) == {"attempt", "evaluation"}
+    assert "rubric" not in default_export
+    assert "rubric" not in default_export["attempt"]
+    assert default_export["attempt"]["attempt_id"] == attempt_id
+    assert default_export["evaluation"] is None
+
+    full_export = svc.dispatch(
+        _make_request(
+            "export.attempt",
+            {"attempt_id": attempt_id, "include_evaluation": True},
+        )
+    )
+    assert set(full_export.keys()) == {"attempt", "evaluation"}
+    assert "rubric" not in full_export
+    assert "rubric" not in full_export["attempt"]
+    assert full_export["evaluation"] is not None
+    assert "rubric" not in full_export["evaluation"]
+    assert full_export["evaluation"]["attempt_id"] == attempt_id
+
+
+@pytest.mark.parametrize(
+    "bad_flag",
+    ["true", 1, 0, []],
+    ids=["string", "one", "zero", "list"],
+)
+def test_export_attempt_ipc_rejects_non_bool_include_evaluation(
+    db_conn: sqlite3.Connection,
+    bad_flag: Any,
+) -> None:
+    mono = _FakeMonoClock()
+    svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
+    ws_id, _, asmt_id = _setup_registered_assessment(svc)
+    attempt_id = _start_and_close_attempt(
+        svc, workspace_id=ws_id, assessment_id=asmt_id, mono=mono
+    )
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        svc.dispatch(
+            _make_request(
+                "export.attempt",
+                {"attempt_id": attempt_id, "include_evaluation": bad_flag},
+            )
+        )
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert "unknown ipc method" not in exc_info.value.message.lower()
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("interaction.show", {}),
+        ("interaction.show", {"attempt_id": "   "}),
+        ("interaction.defer", {}),
+        ("interaction.defer", {"attempt_id": "   "}),
+        ("interaction.checkpoint", {"stage": "OVERVIEW", "summary": "s"}),
+        ("interaction.checkpoint", {"attempt_id": "   ", "stage": "OVERVIEW", "summary": "s"}),
+        ("interaction.abandon", {}),
+        ("interaction.abandon", {"attempt_id": "   "}),
+        ("interaction.reopen", {}),
+        ("interaction.reopen", {"attempt_id": "   "}),
+        ("interaction.consolidate", {}),
+        ("interaction.consolidate", {"attempt_id": "   "}),
+        ("export.attempt", {}),
+        ("export.attempt", {"attempt_id": "   "}),
+    ],
+)
+def test_interaction_and_export_ipc_reject_missing_or_blank_attempt_id(
+    service: CoreService,
+    method: str,
+    params: dict[str, Any],
+) -> None:
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(_make_request(method, params))
+
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert "unknown ipc method" not in exc_info.value.message.lower()
