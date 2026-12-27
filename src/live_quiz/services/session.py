@@ -137,9 +137,21 @@ class SessionService:
         self._wall_clock = wall_clock
 
         self._bootstrap_tokens: dict[str, str] = {}
+        self._token_invalidation_callbacks: list[Callable[[str], None]] = []
         self._active_attempt_id: str | None = None
         self._active_base_ns: int = 0
         self._active_run_start_ns: int | None = None
+
+    def set_http_port(self, port: int) -> None:
+        """Update the bound loopback HTTP port used to construct session launch URLs."""
+        if not 0 <= port <= 65535:
+            raise ValueError(f"HTTP port must be between 0 and 65535, got {port}")
+        self._http_port = port
+
+    def register_token_invalidation_callback(self, callback: Callable[[str], None]) -> None:
+        """Register a listener invoked with ``attempt_id`` when active tokens are revoked."""
+        if callback not in self._token_invalidation_callbacks:
+            self._token_invalidation_callbacks.append(callback)
 
     def _clear_active_tracking(self) -> None:
         self._active_attempt_id = None
@@ -151,13 +163,18 @@ class SessionService:
         self._active_base_ns = base_ns
         self._active_run_start_ns = start_mono_ns
 
-    def _invalidate_tokens_for_attempt(self, attempt_id: str) -> None:
+    def _invalidate_tokens_for_attempt(self, attempt_id: str, *, notify: bool = True) -> None:
         stale = [tok for tok, aid in self._bootstrap_tokens.items() if aid == attempt_id]
         for tok in stale:
             del self._bootstrap_tokens[tok]
+        if notify:
+            for callback in self._token_invalidation_callbacks:
+                callback(attempt_id)
 
     def _mint_bootstrap_token(self, attempt_id: str) -> str:
-        self._invalidate_tokens_for_attempt(attempt_id)
+        # Why: clearing prior unredeemed bootstrap tokens on mint must not fire session
+        # termination callbacks, which are reserved for pause, close_early, completion, or timeout.
+        self._invalidate_tokens_for_attempt(attempt_id, notify=False)
         token = secrets.token_urlsafe(32)
         self._bootstrap_tokens[token] = attempt_id
         return token
@@ -576,6 +593,46 @@ class SessionService:
             "accumulated_active_ns": elapsed_ns,
             "time_limit_ns": attempt["time_limit_ns"],
             "terminated_at": now_wall,
+        }
+
+    def get_public_session(self, attempt_id: str) -> dict[str, Any]:
+        """Return the rubric-free public DTO for an ACTIVE attempt after deadline admission."""
+        self.admit_deadline()
+        attempt = self._require_active_attempt(attempt_id)
+
+        elapsed_ns = self._elapsed_active_ns(attempt, self._monotonic_clock())
+        time_limit_ns: int | None = attempt["time_limit_ns"]
+        if time_limit_ns is not None:
+            limit_ns = int(time_limit_ns)
+            elapsed_ns = min(elapsed_ns, limit_ns)
+            remaining_ns: int | None = max(0, limit_ns - elapsed_ns)
+        else:
+            remaining_ns = None
+
+        # Why: public learner DTOs must never touch rubric_json or grading logic.
+        questionnaire = self._load_questionnaire(attempt["assessment_id"])
+        response_rows = queries.list_attempt_responses(self._conn, attempt_id)
+        responses: dict[str, dict[str, Any]] = {}
+        for row in response_rows:
+            payload_raw = row["payload_json"]
+            responses[row["question_id"]] = {
+                "response_status": row["response_status"],
+                "payload": json.loads(payload_raw) if payload_raw is not None else None,
+                "updated_at": row["updated_at"],
+            }
+
+        return {
+            "attempt_id": attempt["attempt_id"],
+            "assessment_id": attempt["assessment_id"],
+            "workspace_id": attempt["workspace_id"],
+            "status": attempt["status"],
+            "title": questionnaire.title,
+            "timing": questionnaire.timing.model_dump(mode="json"),
+            "accumulated_active_ns": elapsed_ns,
+            "time_limit_ns": time_limit_ns,
+            "remaining_ns": remaining_ns,
+            "questions": [q.model_dump(mode="json") for q in questionnaire.questions],
+            "responses": responses,
         }
 
     def redeem_bootstrap_token(self, token: str) -> str | None:

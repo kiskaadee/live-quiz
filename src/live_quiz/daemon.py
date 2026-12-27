@@ -7,13 +7,18 @@ import asyncio
 import contextlib
 import logging
 import signal
+import socket
 import sqlite3
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+import uvicorn
+
+from live_quiz.http import create_app
 from live_quiz.ipc import IpcDomainError, IpcServer
 from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
 from live_quiz.services.core import CoreService
@@ -114,27 +119,102 @@ async def _checkpoint_loop(
             break
 
 
+class _EmbeddedUvicornServer(uvicorn.Server):
+    """Uvicorn server that leaves process signal ownership to ``LmsdDaemon``."""
+
+    def install_signal_handlers(self) -> None:
+        # Why: LmsdDaemon owns SIGINT/SIGTERM handling for coordinated shutdown.
+        return
+
+
+def _bind_loopback_http_socket(host: str, port: int) -> socket.socket:
+    """Pre-bind a non-blocking TCP socket on a validated loopback host."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen(128)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+async def _wait_for_http_server_start(
+    http_server: uvicorn.Server,
+    http_task: asyncio.Task[None],
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Wait until Uvicorn starts serving, errors, or exceeds ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while not http_server.started:
+        if http_task.done():
+            await http_task
+            raise RuntimeError("HTTP server exited before marking itself started")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"HTTP server failed to start within {timeout:.1f}s")
+        await asyncio.sleep(0.01)
+
+
+async def _stop_http_server(
+    http_server: uvicorn.Server | None,
+    http_task: asyncio.Task[None] | None,
+    http_sock: socket.socket | None,
+) -> None:
+    """Gracefully stop Uvicorn, cancel on timeout, and close the bound socket."""
+    try:
+        if http_server is not None:
+            http_server.should_exit = True
+        if http_task is not None:
+            try:
+                await asyncio.wait_for(http_task, timeout=2.0)
+            except TimeoutError:
+                http_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await http_task
+    finally:
+        if http_sock is not None:
+            with contextlib.suppress(OSError):
+                http_sock.close()
+
+
 class LmsdDaemon:
-    """Lifecycle coordinator for database verification, reconciliation, and IPC serving."""
+    """Lifecycle coordinator for database verification, reconciliation, HTTP, and IPC serving."""
 
     def __init__(self, config: DaemonConfig) -> None:
         self.config = config
         self._conn: sqlite3.Connection | None = None
         self._service: CoreService | None = None
         self._server: IpcServer | None = None
+        self._http_sock: socket.socket | None = None
+        self._http_server: uvicorn.Server | None = None
+        self._http_task: asyncio.Task[None] | None = None
+        self._http_port: int | None = None
         self._checkpoint_stop: asyncio.Event | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
 
+    @property
+    def http_port(self) -> int | None:
+        """Return the bound loopback HTTP port while running, else ``None``."""
+        return self._http_port
+
     async def start(self) -> None:
-        """Verify DB health, reconcile stale ACTIVE attempts, and start IPC serving."""
+        """Verify DB health, reconcile stale ACTIVE attempts, and start IPC and HTTP serving."""
         if self._server is not None:
             raise RuntimeError("LmsdDaemon is already running")
 
         # Why: open_verified_connection fails closed without creating or migrating the DB.
         conn = open_verified_connection(self.config.db_path)
         started_server: IpcServer | None = None
+        http_sock: socket.socket | None = None
+        http_server: uvicorn.Server | None = None
+        http_task: asyncio.Task[None] | None = None
         checkpoint_stop: asyncio.Event | None = None
         checkpoint_task: asyncio.Task[None] | None = None
+        bound_port: int | None = None
         try:
             reconcile_startup_attempts(conn)
             service = CoreService(
@@ -145,6 +225,31 @@ class LmsdDaemon:
             server = IpcServer(self.config.socket_path, service.dispatch)
             await server.start()
             started_server = server
+
+            # Why: Pre-bind so bind errors raise OSError cleanly (never sys.exit inside uvicorn)
+            # and ephemeral port discovery is atomic with Host/Origin allowlist & launch_url.
+            http_sock = _bind_loopback_http_socket(self.config.http_host, self.config.http_port)
+            bound_port = int(http_sock.getsockname()[1])
+            service.session_service.set_http_port(bound_port)
+
+            app = create_app(
+                service.session_service,
+                host=self.config.http_host,
+                port=bound_port,
+            )
+
+            uvicorn_config = uvicorn.Config(
+                app,
+                host=self.config.http_host,
+                port=bound_port,
+                log_level="warning",
+                access_log=False,
+                lifespan="off",
+            )
+            http_server = _EmbeddedUvicornServer(uvicorn_config)
+            http_task = asyncio.create_task(http_server.serve(sockets=[http_sock]))
+            await _wait_for_http_server_start(http_server, http_task)
+
             checkpoint_stop = asyncio.Event()
             checkpoint_task = asyncio.create_task(
                 _checkpoint_loop(
@@ -164,26 +269,41 @@ class LmsdDaemon:
                         await checkpoint_task
             finally:
                 try:
-                    if started_server is not None:
-                        await started_server.stop()
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await _stop_http_server(http_server, http_task, http_sock)
                 finally:
-                    # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
-                    conn.close()
+                    try:
+                        if started_server is not None:
+                            await started_server.stop()
+                    finally:
+                        # Why: Avoid leaking an open SQLite connection when startup fails mid-way.
+                        conn.close()
             raise
 
         self._conn = conn
         self._service = service
         self._server = server
+        self._http_sock = http_sock
+        self._http_server = http_server
+        self._http_task = http_task
+        self._http_port = bound_port
         self._checkpoint_stop = checkpoint_stop
         self._checkpoint_task = checkpoint_task
 
     async def stop(self) -> None:
-        """Idempotently stop checkpointing and the IPC server, then close the SQLite connection."""
+        """Idempotently stop checkpointing, HTTP, and IPC servers, then close SQLite."""
         if self._checkpoint_stop is not None:
             self._checkpoint_stop.set()
             self._checkpoint_stop = None
         task = self._checkpoint_task
         self._checkpoint_task = None
+        http_server = self._http_server
+        self._http_server = None
+        http_task = self._http_task
+        self._http_task = None
+        http_sock = self._http_sock
+        self._http_sock = None
+        self._http_port = None
         server = self._server
         self._server = None
         self._service = None
@@ -197,11 +317,14 @@ class LmsdDaemon:
                     await task
         finally:
             try:
-                if server is not None:
-                    await server.stop()
+                await _stop_http_server(http_server, http_task, http_sock)
             finally:
-                if conn is not None:
-                    conn.close()
+                try:
+                    if server is not None:
+                        await server.stop()
+                finally:
+                    if conn is not None:
+                        conn.close()
 
     async def serve_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Run the daemon until ``stop_event`` is set or a termination signal arrives."""
