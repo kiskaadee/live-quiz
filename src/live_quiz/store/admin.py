@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import tempfile
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from live_quiz.store.backup import (
+    BackupVerificationError,
     _ensure_private_dirs,  # pyright: ignore[reportPrivateUsage]
     _fsync_path,  # pyright: ignore[reportPrivateUsage]
     _unlink_wal_sidecars,  # pyright: ignore[reportPrivateUsage]
@@ -45,6 +47,37 @@ def _create_private_db_file(db_path: Path, mode: int) -> None:
     os.close(fd)
     if os.name == "posix":
         os.chmod(db_path, mode)
+
+
+def _copy_raw_with_mode(src: Path, dst: Path, mode: int) -> None:
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as dst_file:
+            with src.open("rb") as src_file:
+                shutil.copyfileobj(src_file, dst_file)
+            dst_file.flush()
+            os.fsync(dst_file.fileno())
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        os.chmod(dst, mode)
+
+
+def _preserve_corrupt_db_copy(
+    db_path: Path,
+    backup_dir: Path,
+    timestamp: str,
+    mode: int,
+) -> Path:
+    corrupt_path = backup_dir / f"{db_path.stem}-pre-restore-corrupt-{timestamp}.sqlite3"
+    _copy_raw_with_mode(db_path, corrupt_path, mode)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            _copy_raw_with_mode(sidecar, Path(f"{corrupt_path}{suffix}"), mode)
+    _fsync_path(backup_dir, is_directory=True)
+    return corrupt_path
 
 
 def _apply_migrations_to_path(db_path: Path) -> int:
@@ -191,6 +224,15 @@ def restore_db(
                     "CORRUPT",
                     f"Staged restore failed PRAGMA quick_check: {quick_check_rows!r}",
                 )
+            # Why: conn.backup() copies page 1 verbatim (including WAL header bytes).
+            # Switching the staged copy to DELETE makes the promoted DB self-contained
+            # before unlinking any stale WAL sidecars belonging to the replaced DB.
+            journal_row = stage_conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+            if journal_row is None or str(journal_row[0]).lower() == "wal":
+                raise DbHealthError(
+                    "CORRUPT",
+                    f"Staged restore failed to switch out of WAL mode: {journal_row!r}",
+                )
         finally:
             if stage_conn is not None:
                 stage_conn.close()
@@ -199,12 +241,19 @@ def restore_db(
 
         if pre_restore_backup_dir is not None and db_path.exists():
             _ensure_private_dirs(pre_restore_backup_dir, mode=0o700)
-            timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
             safety_path = (
                 pre_restore_backup_dir / f"{db_path.stem}-pre-restore-{timestamp}.sqlite3"
             )
-            backup_db(db_path, safety_path)
-            _set_db_permissions(safety_path, mode)
+            try:
+                backup_db(db_path, safety_path)
+            except (BackupVerificationError, sqlite3.DatabaseError):
+                # Why: If the live DB is corrupt, preserve raw forensic evidence
+                # (including WAL/SHM sidecars) before promoting the verified backup.
+                # Any OSError during raw copy fails closed without overwriting db_path.
+                _preserve_corrupt_db_copy(db_path, pre_restore_backup_dir, timestamp, mode)
+            else:
+                _set_db_permissions(safety_path, mode)
 
         # Why: Flush staged bytes before atomic rename, clear stale WAL sidecars
         # belonging to the replaced DB, and fsync the parent directory entry.

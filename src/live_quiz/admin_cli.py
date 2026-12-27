@@ -5,12 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
+from live_quiz.schemas.cli_contracts import (
+    CLI_SCHEMA_VERSION,
+    CliErrorCode,
+    exit_code_for_error,
+)
 from live_quiz.store.admin import (
     backup_db,
     inspect_db_health,
@@ -21,10 +26,71 @@ from live_quiz.store.admin import (
 from live_quiz.store.backup import BackupVerificationError
 from live_quiz.store.health import DbHealthError
 
+_ADMIN_COMMANDS: frozenset[str] = frozenset(
+    {"provision", "health", "migrate", "backup", "restore"}
+)
+_INACCESSIBLE_SQLITE_PRIMARY_CODES: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_CANTOPEN,
+    }
+)
+_INACCESSIBLE_ERROR_TOKENS: tuple[str, ...] = (
+    "locked",
+    "busy",
+    "unable to open",
+    "permission",
+    "readonly",
+)
 
-def build_parser() -> argparse.ArgumentParser:
+
+class _ArgParseError(Exception):
+    """Internal signal raised by ``_JsonAwareArgumentParser`` in ``--json`` mode."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class _JsonAwareArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that raises on parse errors when JSON mode is active."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._json_mode: bool = False
+
+    def set_json_mode(self, enabled: bool) -> None:
+        self._json_mode = enabled
+
+    def error(self, message: str) -> NoReturn:
+        if self._json_mode:
+            raise _ArgParseError(message)
+        super().error(message)
+
+
+def _infer_command(argv: Sequence[str]) -> str:
+    for token in argv:
+        if token in _ADMIN_COMMANDS:
+            return token
+    return "lmsd-admin"
+
+
+def _classify_sqlite_operational_error(exc: sqlite3.OperationalError) -> CliErrorCode:
+    primary_code = exc.sqlite_errorcode & 0xFF
+    msg = str(exc).lower()
+    if primary_code in _INACCESSIBLE_SQLITE_PRIMARY_CODES or any(
+        token in msg for token in _INACCESSIBLE_ERROR_TOKENS
+    ):
+        return "MISSING_OR_LOCKED"
+    return "CORRUPT"
+
+
+def build_parser(*, json_mode: bool = False) -> argparse.ArgumentParser:
     """Build the argument parser for ``lmsd-admin``."""
-    common = argparse.ArgumentParser(add_help=False)
+    common = _JsonAwareArgumentParser(add_help=False)
     common.add_argument(
         "--json",
         action="store_true",
@@ -32,10 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit single-line JSON output on stdout.",
     )
 
-    parser = argparse.ArgumentParser(
+    parser = _JsonAwareArgumentParser(
         prog="lmsd-admin",
         description="Out-of-band SQLite administration CLI for lmsd.",
     )
+    parser.set_json_mode(json_mode)
     parser.add_argument(
         "--json",
         action="store_true",
@@ -70,7 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
     backup_parser = subparsers.add_parser(
         "backup",
         parents=[common],
-        help="Create a verified online SQLite backup with owner-only permissions.",
+        help=(
+            "Create a verified online SQLite backup with owner-only permissions "
+            "(rejects UNSUPPORTED_SCHEMA; allows MIGRATION_REQUIRED for pre-upgrade backups)."
+        ),
     )
     backup_parser.add_argument("--db-path", type=Path, required=True)
     backup_parser.add_argument("--dest", type=Path, required=True)
@@ -84,6 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--db-path", type=Path, required=True)
     restore_parser.add_argument("--pre-restore-backup-dir", type=Path, default=None)
 
+    for sub in subparsers.choices.values():
+        sub.set_json_mode(json_mode)
+
     return parser
 
 
@@ -95,7 +168,12 @@ def _emit_success(
     plain_message: str,
 ) -> int:
     if as_json:
-        payload = {"ok": True, "command": command, "data": data}
+        payload = {
+            "ok": True,
+            "cli_schema_version": CLI_SCHEMA_VERSION,
+            "command": command,
+            "data": data,
+        }
         print(json.dumps(payload))
     else:
         print(plain_message)
@@ -112,6 +190,7 @@ def _emit_error(
     if as_json:
         payload = {
             "ok": False,
+            "cli_schema_version": CLI_SCHEMA_VERSION,
             "command": command,
             "error": {"code": code, "message": message},
         }
@@ -207,8 +286,18 @@ _DB_TO_CLI_ERROR: dict[str, CliErrorCode] = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``lmsd-admin`` operator CLI."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_requested = "--json" in raw_argv
+    parser = build_parser(json_mode=json_requested)
+    try:
+        args = parser.parse_args(raw_argv)
+    except _ArgParseError as exc:
+        return _emit_error(
+            command=_infer_command(raw_argv),
+            code="VALIDATION_ERROR",
+            message=exc.message,
+            as_json=True,
+        )
     command: str = args.command
     as_json = bool(getattr(args, "json", False))
 
@@ -218,6 +307,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = _DB_TO_CLI_ERROR.get(exc.code, "MISSING_OR_LOCKED")
         return _emit_error(command=command, code=code, message=exc.detail, as_json=as_json)
     except BackupVerificationError as exc:
+        return _emit_error(command=command, code="CORRUPT", message=str(exc), as_json=as_json)
+    except sqlite3.OperationalError as exc:
+        code = _classify_sqlite_operational_error(exc)
+        return _emit_error(command=command, code=code, message=str(exc), as_json=as_json)
+    except sqlite3.DatabaseError as exc:
         return _emit_error(command=command, code="CORRUPT", message=str(exc), as_json=as_json)
     except OSError as exc:
         return _emit_error(
