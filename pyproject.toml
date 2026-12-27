@@ -22,7 +22,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
+    "fastapi>=0.115,<1.0",
     "pydantic>=2.10,<3.0",
+    "uvicorn>=0.32,<1.0",
 ]
 
 [project.urls]
@@ -36,7 +38,9 @@ learningctl = "live_quiz.cli:main"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28,<1.0",
     "jsonschema>=4.23,<5.0",
+    "playwright>=1.49,<2.0",
     "pyright>=1.1.390",
     "pytest>=8.3,<9.0",
     "ruff>=0.8,<1.0",
@@ -44,6 +48,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/live_quiz"]
+artifacts = ["src/live_quiz/web/dist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
