@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 from typing import Any, Literal
 
 from live_quiz.ipc.errors import IpcDomainError
@@ -91,9 +92,15 @@ class MasteryService:
             )
         else:
             for obj_id in sorted(history_by_id):
-                history = history_by_id[obj_id]
-                # Why: rows arrive sorted ASC by (consolidated_at, consolidation_id, objective_id),
-                # so the final entry is the latest chronological evidence record.
+                # Why: parse ISO-8601 instants explicitly so externally injected mixed
+                # whole-second/fractional-second UTC strings still sort chronologically.
+                history = sorted(
+                    history_by_id[obj_id],
+                    key=lambda item: (
+                        datetime.fromisoformat(item["consolidated_at"].replace("Z", "+00:00")),
+                        item["consolidation_id"],
+                    ),
+                )
                 latest = history[-1]
                 objectives.append(
                     {

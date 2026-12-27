@@ -21,6 +21,7 @@ from live_quiz.schemas.cli_contracts import (
 from live_quiz.schemas.contracts import CriterionEvaluation, Evaluation, validate_evaluation
 from live_quiz.services._common import (
     decode_stored_json,
+    load_aligned_evaluation,
     new_id,
     utc_now_iso,
     validate_stored,
@@ -62,6 +63,23 @@ def _build_interaction_summary(
             "abandoned_at": abandoned_at,
         }
     )
+
+
+def _build_summary_or_corrupt(
+    *,
+    attempt: dict[str, Any],
+    interaction: dict[str, Any],
+    has_evaluation: bool,
+) -> InteractionSummary:
+    """Validate an InteractionSummary projection, mapping contract errors to CORRUPT."""
+    try:
+        return _build_interaction_summary(
+            attempt=attempt,
+            interaction=interaction,
+            has_evaluation=has_evaluation,
+        )
+    except ValidationError as exc:
+        raise IpcDomainError("CORRUPT", f"Stored interaction state is corrupt: {exc}") from exc
 
 
 def _rollup_objective_evidence(evaluation: Evaluation) -> list[tuple[str, str, str]]:
@@ -150,12 +168,12 @@ class InteractionService:
                     f"Stored debrief checkpoint is corrupt: {exc}",
                 ) from exc
 
+        summary = _build_summary_or_corrupt(
+            attempt=attempt,
+            interaction=interaction,
+            has_evaluation=evaluation is not None,
+        )
         try:
-            summary = _build_interaction_summary(
-                attempt=attempt,
-                interaction=interaction,
-                has_evaluation=evaluation is not None,
-            )
             detail = InteractionDetail(
                 interaction=summary,
                 checkpoint=checkpoint,
@@ -188,7 +206,7 @@ class InteractionService:
             has_evaluation = (
                 queries.get_evaluation_by_attempt_id(self._conn, attempt_id) is not None
             )
-            return _build_interaction_summary(
+            return _build_summary_or_corrupt(
                 attempt=attempt,
                 interaction=updated,
                 has_evaluation=has_evaluation,
@@ -295,7 +313,7 @@ class InteractionService:
             has_evaluation = (
                 queries.get_evaluation_by_attempt_id(self._conn, attempt_id) is not None
             )
-            return _build_interaction_summary(
+            return _build_summary_or_corrupt(
                 attempt=attempt,
                 interaction=updated,
                 has_evaluation=has_evaluation,
@@ -332,9 +350,15 @@ class InteractionService:
                             f"Interaction '{attempt_id}' is CONSOLIDATED without a "
                             "consolidated_interactions row",
                         )
+                    if interaction["disposition"] != "CONSOLIDATED":
+                        raise IpcDomainError(
+                            "CORRUPT",
+                            f"Consolidated record exists for attempt '{attempt_id}' but "
+                            f"interaction disposition is '{interaction['disposition']}'",
+                        )
                     return ConsolidationResult(
                         attempt_id=attempt_id,
-                        assessment_id=attempt["assessment_id"],
+                        assessment_id=existing["assessment_id"],
                         status="ALREADY_CONSOLIDATED",
                         consolidated_at=existing["consolidated_at"],
                     ).model_dump(mode="json")
@@ -361,12 +385,18 @@ class InteractionService:
                                 f"Objective '{obs.objective_id}' not found",
                             )
 
-                evaluation = validate_stored(
+                evaluation = load_aligned_evaluation(
                     eval_row["evaluation_json"],
-                    validate_evaluation,
-                    label="evaluation",
+                    attempt_id=attempt_id,
+                    assessment_id=attempt["assessment_id"],
                 )
                 evidence_items = _rollup_objective_evidence(evaluation)
+                for objective_id, _, _ in evidence_items:
+                    if queries.get_objective_by_id(self._conn, objective_id) is None:
+                        raise IpcDomainError(
+                            "CORRUPT",
+                            f"Stored evaluation references unknown objective '{objective_id}'",
+                        )
                 now = self._wall_clock()
                 consolidation_id = new_id("cons")
 

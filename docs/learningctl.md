@@ -143,6 +143,7 @@ Every `learningctl --json` command emits a single JSON object with required `cli
   - Persists a lightweight structured debrief checkpoint (`schemas/cli/debrief-checkpoint.schema.json`)—never full chat transcripts.
 - **`learningctl interaction abandon --attempt-id <id> [--reason <text>] [--json]`**
   - Transitions an `OPEN` interaction (in either `awaiting_evaluation` or `awaiting_debrief`) to reversible `ABANDONED`, retaining payloads without auto-revival.
+  - In schema v1, `--reason` is validated as non-empty text and echoed transiently in the immediate response only; it is not persisted on the `interactions` table and is not returned by subsequent `show` or `status --include-abandoned` calls.
 - **`learningctl interaction reopen --attempt-id <id> [--json]`**
   - Explicit learner revival transitioning `ABANDONED → OPEN`.
 - **`learningctl interaction consolidate --attempt-id <id> [--observations <path|->] [--json]`**

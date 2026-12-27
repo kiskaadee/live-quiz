@@ -5,15 +5,13 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from pydantic import ValidationError
-
 from live_quiz.ipc.errors import IpcDomainError
-from live_quiz.schemas.contracts import (
-    Attempt,
-    validate_evaluation,
-    validate_questionnaire,
+from live_quiz.schemas.contracts import validate_questionnaire
+from live_quiz.services._common import (
+    load_aligned_evaluation,
+    load_validated_attempt,
+    validate_stored,
 )
-from live_quiz.services._common import decode_stored_json, validate_stored
 from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
@@ -53,62 +51,14 @@ class ExportService:
                 f"Assessment '{attempt['assessment_id']}' not found",
             )
 
-        # Why: only questionnaire_json is decoded; rubric_json is intentionally never read or
-        # returned in export bundles.
+        # Why: rubric_json is never accessed, decoded, or returned in export bundles.
         questionnaire = validate_stored(
             assessment["questionnaire_json"],
             validate_questionnaire,
             label="questionnaire",
         )
 
-        response_rows = queries.list_attempt_responses(self._conn, attempt_id)
-        responses_by_question = {row["question_id"]: row for row in response_rows}
-        responses: list[dict[str, Any]] = []
-        for question in questionnaire.questions:
-            row = responses_by_question.get(question.id)
-            if row is None:
-                responses.append(
-                    {
-                        "question_id": question.id,
-                        "objectives": list(question.objectives),
-                        "response_status": "UNANSWERED",
-                        "payload": None,
-                    }
-                )
-            else:
-                raw_payload: str | None = row["payload_json"]
-                responses.append(
-                    {
-                        "question_id": question.id,
-                        "objectives": list(question.objectives),
-                        "response_status": row["response_status"],
-                        "payload": (
-                            decode_stored_json(
-                                raw_payload,
-                                label=f"response payload for '{question.id}'",
-                            )
-                            if raw_payload is not None
-                            else None
-                        ),
-                    }
-                )
-
-        try:
-            attempt_model = Attempt.model_validate(
-                {
-                    "attempt_id": attempt["attempt_id"],
-                    "assessment_id": attempt["assessment_id"],
-                    "schema_version": attempt["schema_version"],
-                    "workspace_id": attempt["workspace_id"],
-                    "status": attempt["status"],
-                    "accumulated_active_ns": attempt["accumulated_active_ns"],
-                    "time_limit_ns": attempt["time_limit_ns"],
-                    "wall_clock_duration_ns": attempt["wall_clock_duration_ns"],
-                    "responses": responses,
-                }
-            )
-        except ValidationError as exc:
-            raise IpcDomainError("CORRUPT", f"Stored attempt is corrupt: {exc}") from exc
+        attempt_model = load_validated_attempt(self._conn, attempt, questionnaire)
 
         evaluation_dump: dict[str, Any] | None = None
         if include_evaluation:
@@ -116,10 +66,10 @@ class ExportService:
             # requesting attempt-only exports are insulated from evaluation records/corruption.
             eval_row = queries.get_evaluation_by_attempt_id(self._conn, attempt_id)
             if eval_row is not None:
-                evaluation_model = validate_stored(
+                evaluation_model = load_aligned_evaluation(
                     eval_row["evaluation_json"],
-                    validate_evaluation,
-                    label="evaluation",
+                    attempt_id=attempt_id,
+                    assessment_id=attempt["assessment_id"],
                 )
                 evaluation_dump = evaluation_model.model_dump(mode="json")
 
