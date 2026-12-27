@@ -10,6 +10,7 @@ import signal
 import socket
 import sqlite3
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import cast
 
 import uvicorn
 
-from live_quiz.http import create_app, set_allowed_port
+from live_quiz.http import create_app
 from live_quiz.ipc import IpcDomainError, IpcServer
 from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
 from live_quiz.services.core import CoreService
@@ -144,12 +145,17 @@ def _bind_loopback_http_socket(host: str, port: int) -> socket.socket:
 async def _wait_for_http_server_start(
     http_server: uvicorn.Server,
     http_task: asyncio.Task[None],
+    *,
+    timeout: float = 5.0,
 ) -> None:
-    """Wait until Uvicorn starts serving or propagates a startup error."""
+    """Wait until Uvicorn starts serving, errors, or exceeds ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
     while not http_server.started:
         if http_task.done():
             await http_task
             raise RuntimeError("HTTP server exited before marking itself started")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"HTTP server failed to start within {timeout:.1f}s")
         await asyncio.sleep(0.01)
 
 
@@ -231,7 +237,6 @@ class LmsdDaemon:
                 host=self.config.http_host,
                 port=bound_port,
             )
-            set_allowed_port(app, bound_port)
 
             uvicorn_config = uvicorn.Config(
                 app,

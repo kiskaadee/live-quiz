@@ -150,7 +150,8 @@ class SessionService:
 
     def register_token_invalidation_callback(self, callback: Callable[[str], None]) -> None:
         """Register a listener invoked with ``attempt_id`` when active tokens are revoked."""
-        self._token_invalidation_callbacks.append(callback)
+        if callback not in self._token_invalidation_callbacks:
+            self._token_invalidation_callbacks.append(callback)
 
     def _clear_active_tracking(self) -> None:
         self._active_attempt_id = None

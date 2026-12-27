@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import importlib.resources
+import json
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pydantic import ValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from live_quiz.ipc.errors import IpcDomainError
@@ -19,6 +22,11 @@ from live_quiz.services.session import SessionService
 
 SESSION_COOKIE_NAME = "lms_session"
 
+# Comfortably above SessionService's 1 MiB response payload cap to allow JSON envelope overhead.
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+
+# Why: 'unsafe-inline' in style-src and data: in img-src/font-src are required by
+# KaTeX and Mermaid rendering, while script-src remains strictly 'self'.
 _CSP_HEADER_VALUE = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -47,10 +55,10 @@ def _normalize_host(host: str) -> str:
 
 
 def _parse_port(raw_port: str) -> int | None:
-    if not raw_port.isdigit():
+    if not (raw_port.isascii() and raw_port.isdigit()):
         return None
     port = int(raw_port)
-    if 0 <= port <= 65535:
+    if 1 <= port <= 65535:
         return port
     return None
 
@@ -80,6 +88,7 @@ class HttpServerConfig:
             return False
         candidate = raw_host.strip().lower()
         host_token = self.formatted_host
+        # Why: port == 0 is only for unconfigured pre-bind/test usage before set_allowed_port.
         if self.port == 0:
             if candidate == host_token:
                 return True
@@ -96,6 +105,7 @@ class HttpServerConfig:
         """Return True only when Origin strictly matches the bound loopback HTTP origin."""
         candidate = raw_origin.strip().lower()
         host_token = self.formatted_host
+        # Why: port == 0 is only for unconfigured pre-bind/test usage before set_allowed_port.
         if self.port == 0:
             base = f"http://{host_token}"
             if candidate == base:
@@ -118,6 +128,7 @@ class HttpSessionStore:
 
     def create(self, attempt_id: str) -> str:
         """Mint and store a fresh opaque session cookie token for ``attempt_id``."""
+        self.invalidate_attempt(attempt_id)
         token = secrets.token_urlsafe(32)
         self._tokens[token] = attempt_id
         return token
@@ -157,11 +168,20 @@ def _apply_security_headers(headers: list[tuple[bytes, bytes]], *, path: str, st
             headers.append((b"cache-control", b"no-store"))
 
 
-def _get_header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
-    for key, value in headers:
-        if key.lower() == name:
-            return value.decode("latin-1")
-    return None
+def _get_headers(headers: list[tuple[bytes, bytes]], name: bytes) -> list[str]:
+    return [value.decode("latin-1") for key, value in headers if key.lower() == name]
+
+
+def _make_send_wrapper(send: Send, *, path: str) -> Send:
+    async def send_wrapper(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            resp_headers = list(message.get("headers", []))
+            _apply_security_headers(resp_headers, path=path, status=status_code)
+            message = {**message, "headers": resp_headers}
+        await send(message)
+
+    return send_wrapper
 
 
 class _SecurityMiddleware:
@@ -177,54 +197,50 @@ class _SecurityMiddleware:
             return
 
         path: str = scope.get("path", "")
+        method: str = scope.get("method", "")
         raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
 
-        host = _get_header(raw_headers, b"host")
-        if not self._config.is_allowed_host(host):
+        host_values = _get_headers(raw_headers, b"host")
+        if len(host_values) != 1 or not self._config.is_allowed_host(host_values[0]):
             response = JSONResponse(
                 status_code=403,
                 content={"error": {"code": "FORBIDDEN", "message": "Disallowed Host header"}},
             )
-            await self._send_with_headers(response, scope, receive, send, path=path)
+            await response(scope, receive, _make_send_wrapper(send, path=path))
             return
 
-        origin = _get_header(raw_headers, b"origin")
-        if origin is not None and not self._config.is_allowed_origin(origin):
+        # Why: Absent Origin is intentionally permitted for non-browser clients;
+        # browser CSRF protection relies on SameSite=Strict session cookies.
+        origin_values = _get_headers(raw_headers, b"origin")
+        if len(origin_values) > 1 or any(
+            not self._config.is_allowed_origin(origin) for origin in origin_values
+        ):
             response = JSONResponse(
                 status_code=403,
                 content={"error": {"code": "FORBIDDEN", "message": "Disallowed Origin header"}},
             )
-            await self._send_with_headers(response, scope, receive, send, path=path)
+            await response(scope, receive, _make_send_wrapper(send, path=path))
             return
 
-        async def send_wrapper(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                status_code = int(message["status"])
-                resp_headers = list(message.get("headers", []))
-                _apply_security_headers(resp_headers, path=path, status=status_code)
-                message = {**message, "headers": resp_headers}
-            await send(message)
+        if method in ("PUT", "POST"):
+            sec_fetch_sites = _get_headers(raw_headers, b"sec-fetch-site")
+            if sec_fetch_sites and (
+                len(sec_fetch_sites) != 1
+                or sec_fetch_sites[0].strip().lower() != "same-origin"
+            ):
+                response = JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "code": "FORBIDDEN",
+                            "message": "Disallowed Sec-Fetch-Site header",
+                        }
+                    },
+                )
+                await response(scope, receive, _make_send_wrapper(send, path=path))
+                return
 
-        await self.app(scope, receive, send_wrapper)
-
-    async def _send_with_headers(
-        self,
-        response: Response,
-        scope: Scope,
-        receive: Receive,
-        send: Send,
-        *,
-        path: str,
-    ) -> None:
-        async def send_wrapper(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                status_code = int(message["status"])
-                resp_headers = list(message.get("headers", []))
-                _apply_security_headers(resp_headers, path=path, status=status_code)
-                message = {**message, "headers": resp_headers}
-            await send(message)
-
-        await response(scope, receive, send_wrapper)
+        await self.app(scope, receive, _make_send_wrapper(send, path=path))
 
 
 def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
@@ -282,6 +298,10 @@ def create_app(
 
     app.add_middleware(_SecurityMiddleware, config=config)
 
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_request: Request, exc: RequestValidationError) -> Response:
+        return _error_response(422, "VALIDATION_ERROR", f"Invalid request: {exc.errors()}")
+
     def _require_session_attempt(request: Request) -> str | None:
         cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
         if not cookie_token:
@@ -324,12 +344,43 @@ def create_app(
     @app.put("/api/session/responses/{question_id}")
     async def put_response(
         question_id: str,
-        body: ResponseUpdateBody,
         request: Request,
     ) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()
+
+        raw_content_length = request.headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                content_length = int(raw_content_length)
+            except ValueError:
+                return _error_response(400, "VALIDATION_ERROR", "Invalid Content-Length header")
+            if content_length > MAX_REQUEST_BODY_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
+                )
+
+        raw_body = await request.body()
+        if len(raw_body) > MAX_REQUEST_BODY_BYTES:
+            return _error_response(
+                413,
+                "PAYLOAD_TOO_LARGE",
+                f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
+            )
+
+        try:
+            parsed_json = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _error_response(400, "VALIDATION_ERROR", "Malformed JSON request body")
+
+        try:
+            body = ResponseUpdateBody.model_validate(parsed_json)
+        except ValidationError as exc:
+            return _error_response(422, "VALIDATION_ERROR", f"Invalid request: {exc.errors()}")
+
         try:
             if body.status == "DRAFT":
                 payload = session_service.autosave_response(attempt_id, question_id, body.payload)
