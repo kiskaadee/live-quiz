@@ -725,6 +725,16 @@ def test_learningctl_cli_execution_does_not_load_sqlite3() -> None:
     )
 
 
+def _assert_no_rubric_anywhere(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in cast(dict[Any, Any], value).items():
+            assert key != "rubric", f"Unexpected 'rubric' key found in export payload: {key!r}"
+            _assert_no_rubric_anywhere(item)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            _assert_no_rubric_anywhere(item)
+
+
 def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Path) -> None:
     """Exercise full T4 lifecycle via real lmsd and learningctl subprocesses."""
     ws_dir = tmp_path / "ws"
@@ -918,7 +928,11 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         assert rc == 0 and err == ""
         assert cp_env["command"] == "interaction checkpoint"
         assert cp_env["data"]["stage"] == "OVERVIEW"
-        assert len(cp_env["data"]["open_probes"]) == 2
+        assert cp_env["data"]["summary"] == "Identified key concepts to review."
+        assert cp_env["data"]["open_probes"] == [
+            "Why is the CLI denied direct DB access?",
+            "Why must marker copies fail closed?",
+        ]
 
         rc, abandon_env, err = _run_learningctl(
             [
@@ -935,6 +949,9 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         assert rc == 0 and err == ""
         assert abandon_env["command"] == "interaction abandon"
         assert abandon_env["data"]["disposition"] == "ABANDONED"
+        assert abandon_env["data"]["reason"] == "Pausing debrief until tomorrow"
+        assert abandon_env["data"]["deferred_at"] is None
+        assert abandon_env["data"]["abandoned_at"] is not None
 
         # Hidden from default status, visible with --include-abandoned.
         rc, hidden_status, err = _run_learningctl(
@@ -963,6 +980,8 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         assert reopen_env["command"] == "interaction reopen"
         assert reopen_env["data"]["disposition"] == "OPEN"
         assert reopen_env["data"]["sub_phase"] == "awaiting_debrief"
+        assert reopen_env["data"]["abandoned_at"] is None
+        assert reopen_env["data"]["deferred_at"] is None
 
         obs_batch = {
             "observations": [
@@ -988,7 +1007,10 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         )
         assert rc == 0 and err == ""
         assert cons_env["command"] == "interaction consolidate"
+        assert cons_env["data"]["attempt_id"] == attempt_id
+        assert cons_env["data"]["assessment_id"] == assessment_id
         assert cons_env["data"]["status"] == "CONSOLIDATED"
+        assert cons_env["data"]["consolidated_at"] is not None
 
         # Idempotent retry returns exit 0 and ALREADY_CONSOLIDATED.
         rc, retry_env, err = _run_learningctl(
@@ -1013,6 +1035,14 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         mastery_obj_ids = [row["objective_id"] for row in mastery_env["data"]["objectives"]]
         assert mastery_obj_ids == [consolidated_obj_id]
         assert observed_only_obj_id not in mastery_obj_ids
+        mastery_row = mastery_env["data"]["objectives"][0]
+        assert mastery_row["consolidated_attempt_count"] == 1
+        assert mastery_row["latest_attainment"] == "NO_EVIDENCE"
+        assert mastery_row["latest_consolidated_at"] == cons_env["data"]["consolidated_at"]
+        assert (
+            mastery_row["evidence_history"][0]["evaluation_id"]
+            == submit_env["data"]["evaluation_id"]
+        )
 
         # Export includes attempt and evaluation with zero rubric key.
         rc, export_env, err = _run_learningctl(
@@ -1022,9 +1052,51 @@ def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Pa
         )
         assert rc == 0 and err == ""
         assert export_env["command"] == "export"
-        assert "rubric" not in export_env["data"]
+        _assert_no_rubric_anywhere(export_env["data"])
         assert export_env["data"]["attempt"]["attempt_id"] == attempt_id
+        assert export_env["data"]["attempt"]["status"] == "CLOSED_EARLY"
         assert export_env["data"]["evaluation"]["attempt_id"] == attempt_id
+
+        # Read-only SQLite URI verification of durable persistence.
+        ro_conn = sqlite3.connect(f"{daemon.db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            obs_rows = ro_conn.execute(
+                "SELECT objective_id, kind, note FROM observations ORDER BY objective_id"
+            ).fetchall()
+            cons_count = ro_conn.execute(
+                "SELECT COUNT(*) FROM consolidated_interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()[0]
+            ev_count = ro_conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM consolidated_objective_evidence coe
+                JOIN consolidated_interactions ci
+                  ON ci.consolidation_id = coe.consolidation_id
+                WHERE ci.attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()[0]
+            disp_row = ro_conn.execute(
+                "SELECT disposition FROM interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        finally:
+            ro_conn.close()
+        assert len(obs_rows) == 2
+        assert (
+            consolidated_obj_id,
+            "PRACTICED",
+            "Explained UDS boundary during debrief",
+        ) in obs_rows
+        assert (
+            observed_only_obj_id,
+            "EXPLORED",
+            "Standalone tutoring dialogue note",
+        ) in obs_rows
+        assert cons_count == 1
+        assert ev_count >= 1
+        assert disp_row == ("CONSOLIDATED",)
 
         stop_rc, _stdout, stop_stderr = daemon.stop()
         assert stop_rc == 0

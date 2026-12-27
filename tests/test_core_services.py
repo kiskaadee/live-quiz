@@ -6,7 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -14,9 +14,18 @@ from pydantic import ValidationError
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.ipc.protocol import IpcRequest
 from live_quiz.schemas.base import UnsupportedSchemaVersionError
-from live_quiz.schemas.cli_contracts import StatusPayload
+from live_quiz.schemas.cli_contracts import (
+    ConsolidationResult,
+    DebriefCheckpoint,
+    InteractionDetail,
+    InteractionSummary,
+    StatusPayload,
+)
 from live_quiz.schemas.contracts import Rubric, audit_fingerprint, validate_questionnaire
 from live_quiz.services.core import CoreService
+from live_quiz.services.export import ExportService
+from live_quiz.services.interaction import InteractionService
+from live_quiz.services.mastery import MasteryService
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import configure_connection
 
@@ -1266,7 +1275,17 @@ def test_write_transaction_rejects_nested_transaction(db_conn: sqlite3.Connectio
     assert row_after is None
 
 
-# --- interaction.* / mastery.query / export.attempt IPC dispatch (T3 Red) ---
+# --- interaction.* / mastery.query / export.attempt IPC dispatch ---
+
+
+def _assert_no_rubric_anywhere(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in cast(dict[Any, Any], value).items():
+            assert key != "rubric", f"Unexpected 'rubric' key found in payload: {key!r}"
+            _assert_no_rubric_anywhere(item)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            _assert_no_rubric_anywhere(item)
 
 
 class _FakeWallClock:
@@ -1302,10 +1321,6 @@ def _start_and_close_attempt(
 def test_core_service_exposes_interaction_mastery_export_properties(
     service: CoreService,
 ) -> None:
-    from live_quiz.services.export import ExportService
-    from live_quiz.services.interaction import InteractionService
-    from live_quiz.services.mastery import MasteryService
-
     assert isinstance(service.interaction_service, InteractionService)
     assert isinstance(service.mastery_service, MasteryService)
     assert isinstance(service.export_service, ExportService)
@@ -1314,8 +1329,6 @@ def test_core_service_exposes_interaction_mastery_export_properties(
 def test_interaction_show_ipc_returns_detail_before_and_after_evaluation(
     db_conn: sqlite3.Connection,
 ) -> None:
-    from live_quiz.schemas.cli_contracts import InteractionDetail
-
     mono = _FakeMonoClock()
     svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
     ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
@@ -1351,8 +1364,6 @@ def test_interaction_defer_ipc_sets_deferred_at_and_status_reflects_it(
     db_conn: sqlite3.Connection,
 ) -> None:
     """AC-PER-02: interaction.defer sets deferred_at while keeping disposition OPEN."""
-    from live_quiz.schemas.cli_contracts import InteractionSummary
-
     defer_time = "2026-12-25T16:05:00Z"
     wall = _FakeWallClock(FIXED_TIME)
     mono = _FakeMonoClock()
@@ -1382,8 +1393,6 @@ def test_interaction_defer_ipc_sets_deferred_at_and_status_reflects_it(
 def test_interaction_checkpoint_ipc_saves_probes_and_defaults_omitted(
     db_conn: sqlite3.Connection,
 ) -> None:
-    from live_quiz.schemas.cli_contracts import DebriefCheckpoint, InteractionDetail
-
     mono = _FakeMonoClock()
     svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
     ws_id, _, asmt_id = _setup_registered_assessment(svc)
@@ -1463,14 +1472,19 @@ def test_interaction_checkpoint_ipc_rejects_invalid_open_probes(
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
     assert "unknown ipc method" not in exc_info.value.message.lower()
+    assert (
+        db_conn.execute(
+            "SELECT COUNT(*) FROM debrief_checkpoints WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()[0]
+        == 0
+    )
 
 
 def test_interaction_abandon_and_reopen_ipc_visibility_in_status(
     db_conn: sqlite3.Connection,
 ) -> None:
     """AC-PER-03: ABANDONED is hidden in default and all-scoped status unless requested."""
-    from live_quiz.schemas.cli_contracts import InteractionSummary
-
     mono = _FakeMonoClock()
     svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
     ws_id, _, asmt_id = _setup_registered_assessment(svc)
@@ -1543,8 +1557,6 @@ def test_interaction_abandon_and_reopen_ipc_visibility_in_status(
 def test_interaction_consolidate_ipc_commits_with_observations_and_is_idempotent(
     db_conn: sqlite3.Connection,
 ) -> None:
-    from live_quiz.schemas.cli_contracts import ConsolidationResult
-
     mono = _FakeMonoClock()
     svc = CoreService(db_conn, clock=lambda: FIXED_TIME, monotonic_clock=mono)
     ws_id, obj_id, asmt_id = _setup_registered_assessment(svc)
@@ -1579,6 +1591,15 @@ def test_interaction_consolidate_ipc_commits_with_observations_and_is_idempotent
     assert first.status == "CONSOLIDATED"
     assert first.consolidated_at == FIXED_TIME
     assert db_conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_interactions").fetchone()[0] == 1
+    assert (
+        db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone()[0] >= 1
+    )
+    disp_row = db_conn.execute(
+        "SELECT disposition FROM interactions WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    assert disp_row == ("CONSOLIDATED",)
 
     retry_raw = svc.dispatch(
         _make_request(
@@ -1626,6 +1647,16 @@ def test_interaction_consolidate_ipc_rejects_non_dict_observations(
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
     assert "unknown ipc method" not in exc_info.value.message.lower()
+    assert db_conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 0
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_interactions").fetchone()[0] == 0
+    assert (
+        db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone()[0] == 0
+    )
+    disp_row = db_conn.execute(
+        "SELECT disposition FROM interactions WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    assert disp_row == ("OPEN",)
 
 
 def test_mastery_query_ipc_scopes_filters_and_excludes_unconsolidated(
@@ -1735,7 +1766,12 @@ def test_mastery_query_ipc_scopes_filters_and_excludes_unconsolidated(
     )
     assert all_scoped["scope"] == "all"
     assert all_scoped["workspace_id"] is None
-    assert {o["objective_id"] for o in all_scoped["objectives"]} == {obj_a, obj_b}
+    all_by_obj = {o["objective_id"]: o for o in all_scoped["objectives"]}
+    assert set(all_by_obj.keys()) == {obj_a, obj_b}
+    assert all_by_obj[obj_a]["consolidated_attempt_count"] == 1
+    assert [e["attempt_id"] for e in all_by_obj[obj_a]["evidence_history"]] == [att_a_cons]
+    assert all_by_obj[obj_b]["consolidated_attempt_count"] == 1
+    assert [e["attempt_id"] for e in all_by_obj[obj_b]["evidence_history"]] == [att_b_cons]
 
     filtered = svc.dispatch(
         _make_request(
@@ -1780,8 +1816,7 @@ def test_export_attempt_ipc_defaults_and_omits_rubric(
 
     default_export = svc.dispatch(_make_request("export.attempt", {"attempt_id": attempt_id}))
     assert set(default_export.keys()) == {"attempt", "evaluation"}
-    assert "rubric" not in default_export
-    assert "rubric" not in default_export["attempt"]
+    _assert_no_rubric_anywhere(default_export)
     assert default_export["attempt"]["attempt_id"] == attempt_id
     assert default_export["evaluation"] is None
 
@@ -1792,10 +1827,8 @@ def test_export_attempt_ipc_defaults_and_omits_rubric(
         )
     )
     assert set(full_export.keys()) == {"attempt", "evaluation"}
-    assert "rubric" not in full_export
-    assert "rubric" not in full_export["attempt"]
+    _assert_no_rubric_anywhere(full_export)
     assert full_export["evaluation"] is not None
-    assert "rubric" not in full_export["evaluation"]
     assert full_export["evaluation"]["attempt_id"] == attempt_id
 
 
@@ -1826,6 +1859,51 @@ def test_export_attempt_ipc_rejects_non_bool_include_evaluation(
     assert exc_info.value.code == "VALIDATION_ERROR"
     assert exc_info.value.exit_code == 2
     assert "unknown ipc method" not in exc_info.value.message.lower()
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_code", "expected_exit"),
+    [
+        ({"scope": "all", "workspace_id": "USE_WS_A"}, "VALIDATION_ERROR", 2),
+        ({"scope": "invalid"}, "VALIDATION_ERROR", 2),
+        (
+            {"scope": "workspace", "workspace_id": "ws-missing"},
+            "UNREGISTERED_WORKSPACE_MARKER",
+            4,
+        ),
+        (
+            {"scope": "workspace", "workspace_id": "USE_WS_A", "all": True},
+            "VALIDATION_ERROR",
+            2,
+        ),
+        ({"scope": "all", "all": False}, "VALIDATION_ERROR", 2),
+        ({"all": True, "workspace_id": "USE_WS_A"}, "VALIDATION_ERROR", 2),
+        ({"scope": "all", "objective_id": "   "}, "VALIDATION_ERROR", 2),
+    ],
+    ids=[
+        "all_with_workspace_id",
+        "invalid_scope",
+        "workspace_missing",
+        "workspace_with_all_true",
+        "all_scope_with_all_false",
+        "all_true_with_workspace_id",
+        "blank_objective_id",
+    ],
+)
+def test_mastery_query_ipc_rejects_invalid_scope_and_params(
+    service: CoreService,
+    params: dict[str, Any],
+    expected_code: str,
+    expected_exit: int,
+) -> None:
+    ws_a = _init_workspace(service, root_path="/ws/a", name="a")["workspace_id"]
+    resolved = {k: (ws_a if v == "USE_WS_A" else v) for k, v in params.items()}
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        service.dispatch(_make_request("mastery.query", resolved))
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.exit_code == expected_exit
 
 
 @pytest.mark.parametrize(

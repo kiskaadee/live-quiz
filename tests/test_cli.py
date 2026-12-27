@@ -1885,8 +1885,18 @@ def test_evaluate_submit_file_rejects_oversized_payload(
 
 
 # ---------------------------------------------------------------------------
-# T4 Red tests: interaction lifecycle, mastery queries, and rubric-free export
+# Interaction lifecycle, mastery queries, and rubric-free export
 # ---------------------------------------------------------------------------
+
+
+def _assert_no_rubric_anywhere(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in cast(dict[Any, Any], value).items():
+            assert key != "rubric", f"Unexpected 'rubric' key found in export payload: {key!r}"
+            _assert_no_rubric_anywhere(item)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            _assert_no_rubric_anywhere(item)
 
 
 def _submit_unanswered_evaluation(
@@ -2246,9 +2256,106 @@ def test_interaction_consolidate_with_observations_persists_rows(
             rows = conn.execute(
                 "SELECT objective_id, kind, note FROM observations"
             ).fetchall()
+            cons_count = conn.execute(
+                "SELECT COUNT(*) FROM consolidated_interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()[0]
+            disp_row = conn.execute(
+                "SELECT disposition FROM interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
         finally:
             conn.close()
         assert rows == [(objective_id, "PRACTICED", f"Consolidated via {source}")]
+        assert cons_count == 1
+        assert disp_row == ("CONSOLIDATED",)
+
+
+def test_interaction_consolidate_unknown_objective_in_observations_returns_not_found(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """consolidate rejects unknown objective_id in --observations with NOT_FOUND (exit 5)."""
+    ws_dir = tmp_path / "study"
+    ws_dir.mkdir()
+
+    with _running_daemon(tmp_path) as socket_path:
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
+            tmp_path, ws_dir, socket_path, monkeypatch, capsys
+        )
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        obs_payload: dict[str, Any] = {
+            "observations": [
+                {
+                    "objective_id": "obj_missing",
+                    "kind": "PRACTICED",
+                    "note": "Should fail with NOT_FOUND.",
+                }
+            ]
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(obs_payload)))
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                "consolidate",
+                "--attempt-id",
+                attempt_id,
+                "--observations",
+                "-",
+                "--json",
+            ]
+        )
+        assert rc == 5
+        envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert envelope.command == "interaction consolidate"
+        assert envelope.error.code == "NOT_FOUND"
+
+
+@pytest.mark.parametrize(
+    ("subcmd", "extra_args"),
+    [
+        ("show", []),
+        ("defer", []),
+        ("checkpoint", ["--stage", "OVERVIEW", "--summary", "Valid summary"]),
+        ("abandon", []),
+        ("reopen", []),
+        ("consolidate", []),
+    ],
+)
+def test_interaction_subcommands_unknown_attempt_id_return_not_found(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    subcmd: str,
+    extra_args: list[str],
+) -> None:
+    """All 6 interaction subcommands return NOT_FOUND (exit 5) for unknown attempt_id."""
+    with _running_daemon(tmp_path) as socket_path:
+        rc = cli.main(
+            [
+                "--socket-path",
+                str(socket_path),
+                "interaction",
+                subcmd,
+                "--attempt-id",
+                "att_missing",
+                *extra_args,
+                "--json",
+            ]
+        )
+        assert rc == 5
+        envelope = CliErrorEnvelope.model_validate(_parse_json_stdout(capsys))
+        assert envelope.command == f"interaction {subcmd}"
+        assert envelope.error.code == "NOT_FOUND"
 
 
 @pytest.mark.parametrize(
@@ -2256,10 +2363,18 @@ def test_interaction_consolidate_with_observations_persists_rows(
     [
         ("stdin", b"{not-valid-json"),
         ("stdin", b'{"observations": NaN}'),
+        ("stdin", b'{"observations": Infinity}'),
+        ("stdin", b'{"observations": -Infinity}'),
         ("stdin", b"\xff\xfe"),
         ("stdin", b"[]"),
+        (
+            "stdin",
+            b'{"observations":[{"objective_id":"obj-1","kind":"PRACTICED","note":"bad\\ud800"}]}',
+        ),
         ("file", b"{not-valid-json"),
         ("file", b'{"observations": NaN}'),
+        ("file", b'{"observations": Infinity}'),
+        ("file", b'{"observations": -Infinity}'),
         ("file", b"\xff\xfe"),
         ("file", b"[]"),
     ],
@@ -2317,10 +2432,13 @@ def test_interaction_consolidate_rejects_oversized_observations_payload(
         obs_arg = "-"
     else:
         obs_path = tmp_path / "oversized_obs.json"
+        prefix = b'{"data": "'
+        suffix = b'"}'
+        filler_len = MAX_FRAME_BYTES + 1 - len(prefix) - len(suffix)
         with obs_path.open("wb") as handle:
-            handle.write(b'{"data": "')
-            handle.write(b"a" * MAX_FRAME_BYTES)
-            handle.write(b'"}')
+            handle.write(prefix)
+            handle.write(b"a" * filler_len)
+            handle.write(suffix)
         obs_arg = str(obs_path)
 
     rc = cli.main(
@@ -2638,7 +2756,7 @@ def test_export_attempt_evaluation_toggle_no_rubric_and_error_cases(
         assert rc == 0
         default_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
         assert default_env.command == "export"
-        assert "rubric" not in default_env.data
+        _assert_no_rubric_anywhere(default_env.data)
         assert default_env.data["evaluation"] is None
         Attempt.model_validate(default_env.data["attempt"])
 
@@ -2657,7 +2775,7 @@ def test_export_attempt_evaluation_toggle_no_rubric_and_error_cases(
         assert rc == 0
         incl_env = CliSuccessEnvelope.model_validate(_parse_json_stdout(capsys))
         assert incl_env.command == "export"
-        assert "rubric" not in incl_env.data
+        _assert_no_rubric_anywhere(incl_env.data)
         Attempt.model_validate(incl_env.data["attempt"])
         evaluation = Evaluation.model_validate(incl_env.data["evaluation"])
         assert evaluation.attempt_id == attempt_id
@@ -2668,35 +2786,76 @@ def test_t4_commands_plain_text_output_smoke(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Plain-text (non---json) invocation exits 0 for interaction show, mastery, and export."""
+    """Plain-text (non---json) invocation exits 0 for all 8 interaction/mastery/export commands."""
     ws_dir = tmp_path / "study"
     ws_dir.mkdir()
 
     with _running_daemon(tmp_path) as socket_path:
-        _objective_id, _assessment_id, attempt_id = _start_and_close_two_question_attempt(
+        objective_id, assessment_id, attempt_id = _start_and_close_two_question_attempt(
             tmp_path, ws_dir, socket_path, monkeypatch, capsys
         )
+        _submit_unanswered_evaluation(
+            socket_path,
+            attempt_id=attempt_id,
+            assessment_id=assessment_id,
+            objective_id=objective_id,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
 
-        for argv in (
-            [
-                "--socket-path",
-                str(socket_path),
-                "interaction",
-                "show",
-                "--attempt-id",
-                attempt_id,
-            ],
-            ["--socket-path", str(socket_path), "mastery"],
-            [
-                "--socket-path",
-                str(socket_path),
-                "export",
-                "--attempt-id",
-                attempt_id,
-            ],
-        ):
-            rc = cli.main(argv)
-            assert rc == 0
+        cases: list[tuple[list[str], list[str]]] = [
+            (
+                ["interaction", "show", "--attempt-id", attempt_id],
+                [attempt_id, "disposition"],
+            ),
+            (
+                ["interaction", "defer", "--attempt-id", attempt_id],
+                [attempt_id, "OPEN"],
+            ),
+            (
+                [
+                    "interaction",
+                    "checkpoint",
+                    "--attempt-id",
+                    attempt_id,
+                    "--stage",
+                    "OVERVIEW",
+                    "--summary",
+                    "Smoke test checkpoint.",
+                ],
+                [attempt_id, "OVERVIEW"],
+            ),
+            (
+                ["interaction", "abandon", "--attempt-id", attempt_id],
+                [attempt_id, "ABANDONED"],
+            ),
+            (
+                ["interaction", "reopen", "--attempt-id", attempt_id],
+                [attempt_id, "OPEN"],
+            ),
+            (
+                ["interaction", "consolidate", "--attempt-id", attempt_id],
+                [attempt_id, "CONSOLIDATED"],
+            ),
+            (
+                ["mastery"],
+                ["scope", "workspace"],
+            ),
+            (
+                ["export", "--attempt-id", attempt_id, "--include-evaluation"],
+                [attempt_id, "status"],
+            ),
+        ]
+        for args, expected_substrings in cases:
+            rc = cli.main(["--socket-path", str(socket_path), *args])
+            assert rc == 0, f"Command {args!r} failed with rc={rc}"
             captured = capsys.readouterr()
             assert captured.out.strip()
             assert captured.err == ""
+            for substring in expected_substrings:
+                assert substring in captured.out, (
+                    f"Expected {substring!r} in output for {args!r}, got: {captured.out!r}"
+                )
+            assert "rubric" not in captured.out.lower(), (
+                f"Unexpected 'rubric' leaked in plain-text output for {args!r}"
+            )
