@@ -292,7 +292,7 @@ def create_app(
         return _error_response(403, "FORBIDDEN", "Valid learner session cookie required")
 
     @app.get("/session/bootstrap")
-    def bootstrap_session(token: str | None = None) -> Response:
+    async def bootstrap_session(token: str | None = None) -> Response:
         if not token:
             return _error_response(403, "FORBIDDEN", "Missing bootstrap token")
         attempt_id = session_service.redeem_bootstrap_token(token)
@@ -311,7 +311,7 @@ def create_app(
         return response
 
     @app.get("/api/session")
-    def get_session(request: Request) -> Response:
+    async def get_session(request: Request) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()
@@ -322,7 +322,11 @@ def create_app(
         return JSONResponse(status_code=200, content=payload)
 
     @app.put("/api/session/responses/{question_id}")
-    def put_response(question_id: str, body: ResponseUpdateBody, request: Request) -> Response:
+    async def put_response(
+        question_id: str,
+        body: ResponseUpdateBody,
+        request: Request,
+    ) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()
@@ -336,7 +340,7 @@ def create_app(
         return JSONResponse(status_code=200, content=payload)
 
     @app.post("/api/session/submit")
-    def submit_session(request: Request) -> Response:
+    async def submit_session(request: Request) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()
@@ -347,7 +351,7 @@ def create_app(
         return JSONResponse(status_code=200, content=payload)
 
     @app.post("/api/session/pause")
-    def pause_session(request: Request) -> Response:
+    async def pause_session(request: Request) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()
@@ -358,7 +362,7 @@ def create_app(
         return JSONResponse(status_code=200, content=payload)
 
     @app.post("/api/session/close-early")
-    def close_session_early(request: Request) -> Response:
+    async def close_session_early(request: Request) -> Response:
         attempt_id = _require_session_attempt(request)
         if attempt_id is None:
             return _unauthorized()

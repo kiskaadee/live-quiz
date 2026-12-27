@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlparse
 
+import httpx
 import pytest
 
 from live_quiz.daemon import DaemonConfig, LmsdDaemon, build_parser, main
 from live_quiz.ipc import send_request
 from live_quiz.services.session import SessionService
+from live_quiz.store.health import open_verified_connection
 from live_quiz.store.migrations import apply_migrations
 
 
@@ -653,3 +657,155 @@ def test_daemon_config_rejects_non_loopback_http_hosts(tmp_path: Path, http_host
             socket_path=tmp_path / "lmsd.sock",
             http_host=http_host,
         )
+
+
+def test_daemon_mounts_hardened_http_server_and_revokes_cookie_on_pause(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        await daemon.start()
+        try:
+            port = daemon.http_port
+            assert isinstance(port, int)
+            assert port > 0
+            base_url = f"http://127.0.0.1:{port}"
+
+            async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+                # AC-SEC-03 / AC-SEC-06: unauthenticated /api/session returns 403 + CSP.
+                unauth = await client.get("/api/session")
+                assert unauth.status_code == 403
+                assert "content-security-policy" in unauth.headers
+
+                # Start quiz session over UDS IPC and verify launch_url uses bound port.
+                ws_id, asmt_id = await asyncio.to_thread(
+                    _setup_workspace_and_assessment, socket_path
+                )
+                started = await asyncio.to_thread(
+                    send_request,
+                    socket_path,
+                    "session.start",
+                    {"workspace_id": ws_id, "assessment_id": asmt_id},
+                )
+                attempt_id = str(started["attempt_id"])
+                launch_url = str(started["launch_url"])
+                parsed = urlparse(launch_url)
+                assert parsed.hostname == "127.0.0.1"
+                assert parsed.port == port
+
+                # Redeem bootstrap token via HTTP -> 303 redirect to / + lms_session cookie.
+                bootstrap = await client.get(launch_url, follow_redirects=False)
+                assert bootstrap.status_code == 303
+                assert bootstrap.headers.get("location") == "/"
+                assert "lms_session" in bootstrap.cookies
+                assert "lms_session" in client.cookies
+
+                # Authenticated session endpoint succeeds while attempt is ACTIVE.
+                authed = await client.get("/api/session")
+                assert authed.status_code == 200
+                assert authed.json()["attempt_id"] == attempt_id
+
+                # AC-SEC-05(c): pausing over UDS IPC immediately invalidates the HTTP cookie.
+                await asyncio.to_thread(
+                    send_request,
+                    socket_path,
+                    "session.pause",
+                    {"attempt_id": attempt_id},
+                )
+                after_pause = await client.get("/api/session")
+                assert after_pause.status_code == 403
+        finally:
+            await daemon.stop()
+
+    asyncio.run(scenario())
+
+
+def test_daemon_stop_shuts_down_http_and_ipc_servers(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    config = DaemonConfig(
+        db_path=db_path,
+        socket_path=socket_path,
+        http_host="127.0.0.1",
+        http_port=0,
+    )
+    daemon = LmsdDaemon(config)
+
+    async def scenario() -> None:
+        await daemon.start()
+        port = daemon.http_port
+        assert isinstance(port, int)
+        assert port > 0
+        base_url = f"http://127.0.0.1:{port}"
+
+        async with httpx.AsyncClient(base_url=base_url, timeout=2.0) as client:
+            resp = await client.get("/api/session")
+            assert resp.status_code == 403
+
+            await daemon.stop()
+            assert not socket_path.exists()
+
+            with pytest.raises(httpx.ConnectError):
+                await client.get("/api/session")
+
+    asyncio.run(scenario())
+
+
+def test_daemon_start_rolls_back_ipc_and_db_when_http_bind_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    opened_conns: list[sqlite3.Connection] = []
+
+    def _tracking_open(path: Path) -> sqlite3.Connection:
+        conn = open_verified_connection(path)
+        opened_conns.append(conn)
+        return conn
+
+    monkeypatch.setattr("live_quiz.daemon.open_verified_connection", _tracking_open)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occupied_port = int(occupied.getsockname()[1])
+
+        daemon = LmsdDaemon(
+            DaemonConfig(
+                db_path=db_path,
+                socket_path=socket_path,
+                http_host="127.0.0.1",
+                http_port=occupied_port,
+            )
+        )
+
+        async def scenario() -> None:
+            with pytest.raises((OSError, SystemExit)):
+                await daemon.start()
+
+            assert not socket_path.exists()
+            assert len(opened_conns) == 1
+            with pytest.raises(sqlite3.ProgrammingError):
+                opened_conns[0].execute("SELECT 1")
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            for conn in opened_conns:
+                with contextlib.suppress(sqlite3.ProgrammingError):
+                    conn.close()
