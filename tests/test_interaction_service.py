@@ -615,6 +615,7 @@ def test_show_returns_detail_across_lifecycle_and_is_read_only(
     # ABANDONED
     clocks.wall_iso = "2026-12-27T01:05:00Z"
     interaction_svc.abandon(attempt_id, reason="Pause topic")
+    row_after_abandon = _get_interaction_row(db_conn, attempt_id)
     abandoned = InteractionDetail.model_validate(interaction_svc.show(attempt_id))
     assert abandoned.interaction.disposition == "ABANDONED"
     assert abandoned.interaction.sub_phase is None
@@ -622,12 +623,14 @@ def test_show_returns_detail_across_lifecycle_and_is_read_only(
     assert abandoned.interaction.abandoned_at == "2026-12-27T01:05:00Z"
     assert abandoned.evaluation == Evaluation.model_validate(eval_payload)
     assert abandoned.checkpoint is not None
+    assert _get_interaction_row(db_conn, attempt_id) == row_after_abandon
 
     # Reopen -> CONSOLIDATED
     clocks.wall_iso = "2026-12-27T01:06:00Z"
     interaction_svc.reopen(attempt_id)
     clocks.wall_iso = "2026-12-27T01:07:00Z"
     interaction_svc.consolidate(attempt_id)
+    row_after_consolidate = _get_interaction_row(db_conn, attempt_id)
     consolidated = InteractionDetail.model_validate(interaction_svc.show(attempt_id))
     assert consolidated.interaction.disposition == "CONSOLIDATED"
     assert consolidated.interaction.sub_phase is None
@@ -635,6 +638,11 @@ def test_show_returns_detail_across_lifecycle_and_is_read_only(
     assert consolidated.interaction.abandoned_at is None
     assert consolidated.evaluation == Evaluation.model_validate(eval_payload)
     assert consolidated.checkpoint is not None
+    assert consolidated.checkpoint.stage == "REFLECTION"
+    assert consolidated.checkpoint.summary == "Learner clarified GET vs PUT."
+    assert consolidated.checkpoint.open_probes == ["Ask about POST retry safety."]
+    assert consolidated.checkpoint.updated_at == "2026-12-27T01:03:00Z"
+    assert _get_interaction_row(db_conn, attempt_id) == row_after_consolidate
 
 
 @pytest.mark.parametrize(
@@ -679,6 +687,74 @@ def test_show_corrupt_stored_json_raises_corrupt_exit_12(
             (corrupt_json, attempt_id),
         )
     db_conn.commit()
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.show(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+def test_show_corrupt_interaction_disposition_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id = _create_closed_attempt(session, world)
+    real_get = queries.get_interaction_by_attempt_id
+
+    def fake_get(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+        row = real_get(conn, att_id)
+        if row is not None and att_id == attempt_id:
+            return {**row, "disposition": "BOGUS"}
+        return row
+
+    monkeypatch.setattr(queries, "get_interaction_by_attempt_id", fake_get)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.show(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+@pytest.mark.parametrize("field", ["stage", "summary"])
+def test_show_corrupt_checkpoint_fields_raise_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id = _create_closed_attempt(session, world)
+    interaction_svc.checkpoint(
+        attempt_id,
+        stage="OVERVIEW",
+        summary="Initial summary.",
+        open_probes=["Probe 1"],
+    )
+
+    if field == "stage":
+        real_get_cp = queries.get_debrief_checkpoint_by_attempt_id
+
+        def fake_get_cp(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+            row = real_get_cp(conn, att_id)
+            if row is not None and att_id == attempt_id:
+                return {**row, "stage": "BOGUS"}
+            return row
+
+        monkeypatch.setattr(queries, "get_debrief_checkpoint_by_attempt_id", fake_get_cp)
+    else:
+        db_conn.execute(
+            "UPDATE debrief_checkpoints SET summary = '   ' WHERE attempt_id = ?",
+            (attempt_id,),
+        )
+        db_conn.commit()
 
     with pytest.raises(IpcDomainError) as exc_info:
         interaction_svc.show(attempt_id)
@@ -877,12 +953,21 @@ def test_checkpoint_rejects_missing_abandoned_and_consolidated(
     assert missing_exc.value.exit_code == 5
 
     abandoned_id = _create_closed_attempt(session, world)
+    interaction_svc.checkpoint(
+        abandoned_id,
+        stage="OVERVIEW",
+        summary="Before abandon.",
+        open_probes=["Keep probe"],
+    )
     interaction_svc.abandon(abandoned_id)
+    ab_cp_before = _get_checkpoint_rows(db_conn, abandoned_id)
+    ab_int_before = _get_interaction_row(db_conn, abandoned_id)
     with pytest.raises(IpcDomainError) as ab_exc:
         interaction_svc.checkpoint(abandoned_id, stage="OVERVIEW", summary="Hi", open_probes=[])
     assert ab_exc.value.code == "INVALID_STATE_TRANSITION"
     assert ab_exc.value.exit_code == 15
-    assert _get_checkpoint_rows(db_conn, abandoned_id) == []
+    assert _get_checkpoint_rows(db_conn, abandoned_id) == ab_cp_before
+    assert _get_interaction_row(db_conn, abandoned_id) == ab_int_before
 
     cons_id, _ = _create_evaluated_attempt(
         session,
@@ -891,12 +976,21 @@ def test_checkpoint_rejects_missing_abandoned_and_consolidated(
         assessment_key="untimed_asmt",
         workspace_key="ws_beta",
     )
+    interaction_svc.checkpoint(
+        cons_id,
+        stage="CONSOLIDATION",
+        summary="Before consolidate.",
+        open_probes=[],
+    )
     interaction_svc.consolidate(cons_id)
+    cons_cp_before = _get_checkpoint_rows(db_conn, cons_id)
+    cons_int_before = _get_interaction_row(db_conn, cons_id)
     with pytest.raises(IpcDomainError) as cons_exc:
         interaction_svc.checkpoint(cons_id, stage="OVERVIEW", summary="Hi", open_probes=[])
     assert cons_exc.value.code == "INVALID_STATE_TRANSITION"
     assert cons_exc.value.exit_code == 15
-    assert _get_checkpoint_rows(db_conn, cons_id) == []
+    assert _get_checkpoint_rows(db_conn, cons_id) == cons_cp_before
+    assert _get_interaction_row(db_conn, cons_id) == cons_int_before
 
 
 # --- 4. abandon() ---
@@ -1178,10 +1272,13 @@ def test_ac_per_04_consolidate_is_atomic_with_evidence_and_observations(
     by_obj = {row["objective_id"]: row for row in evidence_rows}
     # obj_1 has COMPLETE (c1) + NO_EVIDENCE (c3) -> PARTIAL
     assert by_obj[world["obj_1"]]["attainment"] == "PARTIAL"
-    assert by_obj[world["obj_1"]]["rationale"].strip()
+    assert (
+        by_obj[world["obj_1"]]["rationale"]
+        == "c1:COMPLETE (SUBMITTED); c3:NO_EVIDENCE (UNANSWERED)"
+    )
     # obj_2 has PARTIAL (c2) -> PARTIAL
     assert by_obj[world["obj_2"]]["attainment"] == "PARTIAL"
-    assert by_obj[world["obj_2"]]["rationale"].strip()
+    assert by_obj[world["obj_2"]]["rationale"] == "c2:PARTIAL (DRAFT)"
 
     obs_rows = _get_all_observations(db_conn)
     assert len(obs_rows) == 2
@@ -1206,6 +1303,10 @@ def test_ac_per_04_consolidate_is_atomic_with_evidence_and_observations(
         ("COMPLETE", "NO_EVIDENCE", "PARTIAL"),
         ("PARTIAL", "NO_EVIDENCE", "PARTIAL"),
         ("PARTIAL", "PARTIAL", "PARTIAL"),
+        ("PARTIAL", "INSUFFICIENT", "PARTIAL"),
+        ("INSUFFICIENT", "PARTIAL", "PARTIAL"),
+        ("NO_EVIDENCE", "COMPLETE", "PARTIAL"),
+        ("NO_EVIDENCE", "PARTIAL", "PARTIAL"),
     ],
 )
 def test_consolidate_deterministic_attainment_rollup_matrix(
@@ -1295,7 +1396,10 @@ def test_consolidate_rationale_is_deterministic_regardless_of_criterion_order(
     ev_b = {r["objective_id"]: r for r in _get_evidence_rows(db_conn, cons_b)}
     assert ev_a[world["obj_1"]]["attainment"] == ev_b[world["obj_1"]]["attainment"]
     assert ev_a[world["obj_1"]]["rationale"] == ev_b[world["obj_1"]]["rationale"]
-    assert ev_a[world["obj_1"]]["rationale"].strip()
+    assert (
+        ev_a[world["obj_1"]]["rationale"]
+        == "c1:COMPLETE (SUBMITTED); c3:NO_EVIDENCE (UNANSWERED)"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1374,12 +1478,17 @@ def test_consolidate_rejects_missing_unevaluated_abandoned_and_corrupt_evaluatio
 
     # Unevaluated OPEN interaction
     uneval_id = _create_closed_attempt(session, world)
+    uneval_before = _get_interaction_row(db_conn, uneval_id)
     with pytest.raises(IpcDomainError) as uneval_exc:
         interaction_svc.consolidate(uneval_id)
     assert uneval_exc.value.code == "INVALID_STATE_TRANSITION"
     assert uneval_exc.value.exit_code == 15
-    assert _get_interaction_row(db_conn, uneval_id)["disposition"] == "OPEN"
+    assert _get_interaction_row(db_conn, uneval_id) == uneval_before
     assert _get_consolidation_rows(db_conn, uneval_id) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone() == (
+        0,
+    )
+    assert _get_all_observations(db_conn) == []
 
     # ABANDONED evaluated interaction
     abandoned_id, _ = _create_evaluated_attempt(
@@ -1390,26 +1499,261 @@ def test_consolidate_rejects_missing_unevaluated_abandoned_and_corrupt_evaluatio
         workspace_key="ws_beta",
     )
     interaction_svc.abandon(abandoned_id)
+    ab_before = _get_interaction_row(db_conn, abandoned_id)
     with pytest.raises(IpcDomainError) as ab_exc:
         interaction_svc.consolidate(abandoned_id)
     assert ab_exc.value.code == "INVALID_STATE_TRANSITION"
     assert ab_exc.value.exit_code == 15
-    assert _get_interaction_row(db_conn, abandoned_id)["disposition"] == "ABANDONED"
+    assert _get_interaction_row(db_conn, abandoned_id) == ab_before
     assert _get_consolidation_rows(db_conn, abandoned_id) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone() == (
+        0,
+    )
+    assert _get_all_observations(db_conn) == []
 
     # Corrupt evaluation_json on OPEN evaluated interaction
     corrupt_id, _ = _create_evaluated_attempt(session, eval_svc, world)
+    interaction_svc.defer(corrupt_id)
+    corrupt_before = _get_interaction_row(db_conn, corrupt_id)
     db_conn.execute(
         "UPDATE evaluations SET evaluation_json = ? WHERE attempt_id = ?",
         ("{corrupt-json", corrupt_id),
     )
     db_conn.commit()
+    clocks.wall_iso = "2026-12-27T01:55:00Z"
     with pytest.raises(IpcDomainError) as corrupt_exc:
         interaction_svc.consolidate(corrupt_id)
     assert corrupt_exc.value.code == "CORRUPT"
     assert corrupt_exc.value.exit_code == 12
-    assert _get_interaction_row(db_conn, corrupt_id)["disposition"] == "OPEN"
+    assert _get_interaction_row(db_conn, corrupt_id) == corrupt_before
     assert _get_consolidation_rows(db_conn, corrupt_id) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone() == (
+        0,
+    )
+    assert _get_all_observations(db_conn) == []
+
+
+def test_consolidate_consolidated_disposition_without_row_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, _ = _create_evaluated_attempt(session, eval_svc, world)
+    db_conn.execute(
+        "UPDATE interactions SET disposition = 'CONSOLIDATED' WHERE attempt_id = ?",
+        (attempt_id,),
+    )
+    db_conn.commit()
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.consolidate(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+@pytest.mark.parametrize("mismatch_field", ["attempt_id", "assessment_id"])
+def test_consolidate_mismatched_evaluation_ids_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    mismatch_field: str,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, payload = _create_evaluated_attempt(session, eval_svc, world)
+    bad_payload = copy.deepcopy(payload)
+    bad_payload[mismatch_field] = f"other-{mismatch_field}"
+    db_conn.execute(
+        "UPDATE evaluations SET evaluation_json = ? WHERE attempt_id = ?",
+        (json.dumps(bad_payload), attempt_id),
+    )
+    db_conn.commit()
+    before = _get_interaction_row(db_conn, attempt_id)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.consolidate(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+    assert _get_interaction_row(db_conn, attempt_id) == before
+    assert _get_consolidation_rows(db_conn, attempt_id) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone() == (
+        0,
+    )
+    assert _get_all_observations(db_conn) == []
+
+
+def test_consolidate_unknown_evaluation_objective_rolls_back_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, payload = _create_evaluated_attempt(session, eval_svc, world)
+    bad_payload = copy.deepcopy(payload)
+    bad_payload["criterion_results"][0]["objective_id"] = "obj-unknown"
+    db_conn.execute(
+        "UPDATE evaluations SET evaluation_json = ? WHERE attempt_id = ?",
+        (json.dumps(bad_payload), attempt_id),
+    )
+    db_conn.commit()
+    before = _get_interaction_row(db_conn, attempt_id)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.consolidate(
+            attempt_id,
+            observations={
+                "observations": [
+                    {"objective_id": world["obj_1"], "kind": "PRACTICED", "note": "Should rollback"}
+                ]
+            },
+        )
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+    assert _get_interaction_row(db_conn, attempt_id) == before
+    assert _get_consolidation_rows(db_conn, attempt_id) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM consolidated_objective_evidence").fetchone() == (
+        0,
+    )
+    assert _get_all_observations(db_conn) == []
+
+
+def test_consolidate_existing_row_with_open_disposition_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, _ = _create_evaluated_attempt(session, eval_svc, world)
+    interaction_id = _get_interaction_row(db_conn, attempt_id)["interaction_id"]
+    eval_row = queries.get_evaluation_by_attempt_id(db_conn, attempt_id)
+    assert eval_row is not None
+    db_conn.execute(
+        """
+        INSERT INTO consolidated_interactions (
+            consolidation_id, interaction_id, attempt_id, assessment_id,
+            workspace_id, evaluation_id, consolidated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "cons-orphan",
+            interaction_id,
+            attempt_id,
+            world["timed_asmt"],
+            world["ws_alpha"],
+            eval_row["evaluation_id"],
+            "2026-12-27T02:00:00Z",
+        ),
+    )
+    db_conn.commit()
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.consolidate(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+@pytest.mark.parametrize("operation", ["defer", "reopen"])
+def test_defer_and_reopen_corrupt_stored_projection_raise_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id = _create_closed_attempt(session, world)
+    if operation == "reopen":
+        interaction_svc.abandon(attempt_id)
+
+    real_get_attempt = queries.get_attempt_by_id
+
+    def fake_get_attempt(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+        row = real_get_attempt(conn, att_id)
+        if row is not None and att_id == attempt_id:
+            return {**row, "assessment_id": "   "}
+        return row
+
+    monkeypatch.setattr(queries, "get_attempt_by_id", fake_get_attempt)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        if operation == "defer":
+            interaction_svc.defer(attempt_id)
+        else:
+            interaction_svc.reopen(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+def test_consolidate_retry_with_invalid_observations_raises_validation_error(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, _ = _create_evaluated_attempt(session, eval_svc, world)
+    interaction_svc.consolidate(attempt_id)
+    cons_before = _get_consolidation_rows(db_conn, attempt_id)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        interaction_svc.consolidate(attempt_id, observations={"observations": []})
+    assert exc_info.value.code == "VALIDATION_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert _get_consolidation_rows(db_conn, attempt_id) == cons_before
+    assert _get_all_observations(db_conn) == []
+
+
+def test_defer_abandon_reopen_and_defer_consolidate_clear_deferred_at(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+
+    attempt_id, _ = _create_evaluated_attempt(session, eval_svc, world)
+
+    clocks.wall_iso = "2026-12-27T01:51:00Z"
+    deferred = InteractionSummary.model_validate(interaction_svc.defer(attempt_id))
+    assert deferred.deferred_at == "2026-12-27T01:51:00Z"
+
+    clocks.wall_iso = "2026-12-27T01:52:00Z"
+    interaction_svc.abandon(attempt_id)
+    assert _get_interaction_row(db_conn, attempt_id)["deferred_at"] is None
+
+    clocks.wall_iso = "2026-12-27T01:53:00Z"
+    reopened = InteractionSummary.model_validate(interaction_svc.reopen(attempt_id))
+    assert reopened.disposition == "OPEN"
+    assert reopened.deferred_at is None
+
+    clocks.wall_iso = "2026-12-27T01:54:00Z"
+    deferred_again = InteractionSummary.model_validate(interaction_svc.defer(attempt_id))
+    assert deferred_again.deferred_at == "2026-12-27T01:54:00Z"
+
+    clocks.wall_iso = "2026-12-27T01:55:00Z"
+    consolidated = ConsolidationResult.model_validate(interaction_svc.consolidate(attempt_id))
+    assert consolidated.status == "CONSOLIDATED"
+    row = _get_interaction_row(db_conn, attempt_id)
+    assert row["disposition"] == "CONSOLIDATED"
+    assert row["deferred_at"] is None
 
 
 def test_consolidate_idempotent_retry_skips_duplicate_rows_and_observations(
@@ -1495,16 +1839,22 @@ def test_consolidate_concurrent_calls_are_idempotent(tmp_path: Path) -> None:
     assert sorted(r.status for r in parsed) == ["ALREADY_CONSOLIDATED", "CONSOLIDATED"]
     assert parsed[0].consolidated_at == parsed[1].consolidated_at
     assert _count_rows(db_path, "consolidated_interactions", attempt_id) == 1
+    assert _count_rows(db_path, "consolidated_objective_evidence") == 2
+    verify_conn = _open_file_db(db_path)
+    try:
+        row = _get_interaction_row(verify_conn, attempt_id)
+        assert row["disposition"] == "CONSOLIDATED"
+        assert row["deferred_at"] is None
+    finally:
+        verify_conn.close()
 
 
 def test_consolidate_integrity_error_fallback_returns_already_consolidated(
-    tmp_path: Path,
     db_conn: sqlite3.Connection,
     clocks: _FakeClocks,
     world: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "lms.db"
     session = _make_session_service(db_conn, clocks=clocks)
     eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
     interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
@@ -1515,48 +1865,90 @@ def test_consolidate_integrity_error_fallback_returns_already_consolidated(
     assert eval_row is not None
     evaluation_id: str = eval_row["evaluation_id"]
 
-    def racing_insert(conn: sqlite3.Connection, **kwargs: Any) -> None:
-        if conn.in_transaction:
-            conn.rollback()
-        other_conn = _open_file_db(db_path)
-        try:
-            other_conn.execute(
-                """
-                UPDATE interactions
-                SET disposition = 'CONSOLIDATED', deferred_at = NULL, updated_at = ?
-                WHERE attempt_id = ?
-                """,
-                ("2026-12-27T02:20:00Z", attempt_id),
-            )
-            other_conn.execute(
-                """
-                INSERT INTO consolidated_interactions (
-                    consolidation_id, interaction_id, attempt_id, assessment_id,
-                    workspace_id, evaluation_id, consolidated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    "cons-winner",
-                    interaction_id,
-                    attempt_id,
-                    world["timed_asmt"],
-                    world["ws_alpha"],
-                    evaluation_id,
-                    "2026-12-27T02:20:00Z",
-                ),
-            )
-            other_conn.commit()
-        finally:
-            other_conn.close()
-        raise sqlite3.IntegrityError(
-            "UNIQUE constraint failed: consolidated_interactions.attempt_id"
+    # Simulate a winning concurrent writer already committed in SQLite.
+    db_conn.execute(
+        """
+        UPDATE interactions
+        SET disposition = 'CONSOLIDATED', deferred_at = NULL, updated_at = ?
+        WHERE attempt_id = ?
+        """,
+        ("2026-12-27T02:20:00Z", attempt_id),
+    )
+    db_conn.execute(
+        """
+        INSERT INTO consolidated_interactions (
+            consolidation_id, interaction_id, attempt_id, assessment_id,
+            workspace_id, evaluation_id, consolidated_at
         )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "cons-winner",
+            interaction_id,
+            attempt_id,
+            world["timed_asmt"],
+            world["ws_alpha"],
+            evaluation_id,
+            "2026-12-27T02:20:00Z",
+        ),
+    )
+    db_conn.commit()
 
-    monkeypatch.setattr(queries, "insert_consolidated_interaction", racing_insert)
+    # Let the losing call see a stale pre-race snapshot once so SQLite raises the real
+    # UNIQUE constraint IntegrityError and write_transaction performs the real rollback.
+    real_get_interaction = queries.get_interaction_by_attempt_id
+    real_get_consolidated = queries.get_consolidated_interaction_by_attempt_id
+    saw_stale_interaction = False
+    saw_stale_consolidated = False
 
-    result = ConsolidationResult.model_validate(interaction_svc.consolidate(attempt_id))
+    def stale_once_interaction(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+        nonlocal saw_stale_interaction
+        row = real_get_interaction(conn, att_id)
+        if row is not None and att_id == attempt_id and not saw_stale_interaction:
+            saw_stale_interaction = True
+            return {**row, "disposition": "OPEN", "deferred_at": "2026-12-27T01:55:00Z"}
+        return row
+
+    def stale_once_consolidated(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+        nonlocal saw_stale_consolidated
+        if att_id == attempt_id and not saw_stale_consolidated:
+            saw_stale_consolidated = True
+            return None
+        return real_get_consolidated(conn, att_id)
+
+    monkeypatch.setattr(queries, "get_interaction_by_attempt_id", stale_once_interaction)
+    monkeypatch.setattr(
+        queries,
+        "get_consolidated_interaction_by_attempt_id",
+        stale_once_consolidated,
+    )
+
+    clocks.wall_iso = "2026-12-27T02:25:00Z"
+    result = ConsolidationResult.model_validate(
+        interaction_svc.consolidate(
+            attempt_id,
+            observations={
+                "observations": [
+                    {
+                        "objective_id": world["obj_1"],
+                        "kind": "PRACTICED",
+                        "note": "Loser observation must not persist.",
+                    }
+                ]
+            },
+        )
+    )
     assert result.attempt_id == attempt_id
     assert result.assessment_id == world["timed_asmt"]
     assert result.status == "ALREADY_CONSOLIDATED"
     assert result.consolidated_at == "2026-12-27T02:20:00Z"
+
+    cons_rows = _get_consolidation_rows(db_conn, attempt_id)
+    assert len(cons_rows) == 1
+    assert cons_rows[0]["consolidation_id"] == "cons-winner"
+    assert _get_evidence_rows(db_conn, "cons-winner") == []
+    assert _get_all_observations(db_conn) == []
+    int_row = _get_interaction_row(db_conn, attempt_id)
+    assert int_row["disposition"] == "CONSOLIDATED"
+    assert int_row["deferred_at"] is None
+    assert int_row["updated_at"] == "2026-12-27T02:20:00Z"

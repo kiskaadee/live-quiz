@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
@@ -18,6 +20,7 @@ from live_quiz.services.export import ExportService
 from live_quiz.services.interaction import InteractionService
 from live_quiz.services.mastery import MasteryService
 from live_quiz.services.session import SessionService
+from live_quiz.store import queries
 from live_quiz.store.migrations import apply_migrations
 from live_quiz.store.schema import configure_connection
 
@@ -502,16 +505,30 @@ def test_mastery_ac_per_01_excludes_open_abandoned_and_observations(
             )
         )
 
+    # Consolidated control attempt in ws_beta proves mastery still surfaces valid records.
+    control_id, _ = _create_evaluated_attempt(
+        session,
+        eval_svc,
+        world,
+        assessment_key="untimed_asmt",
+        workspace_key="ws_beta",
+    )
+    interaction_svc.consolidate(control_id)
+
     assert mastery_svc.query(scope="workspace", workspace_id=world["ws_alpha"]) == {
         "scope": "workspace",
         "workspace_id": world["ws_alpha"],
         "objectives": [],
     }
-    assert mastery_svc.query(scope="all", workspace_id=None) == {
-        "scope": "all",
-        "workspace_id": None,
-        "objectives": [],
-    }
+    beta_result = mastery_svc.query(scope="workspace", workspace_id=world["ws_beta"])
+    assert len(beta_result["objectives"]) == 2
+    assert all(obj["consolidated_attempt_count"] == 1 for obj in beta_result["objectives"])
+    all_result = mastery_svc.query(scope="all", workspace_id=None)
+    assert len(all_result["objectives"]) == 2
+    assert all(
+        [e["attempt_id"] for e in obj["evidence_history"]] == [control_id]
+        for obj in all_result["objectives"]
+    )
 
 
 def test_mastery_multi_attempt_chronological_history_and_latest_attainment(
@@ -548,9 +565,15 @@ def test_mastery_multi_attempt_chronological_history_and_latest_attainment(
     result = mastery_svc.query(scope="workspace", workspace_id=world["ws_alpha"])
     assert result["scope"] == "workspace"
     assert result["workspace_id"] == world["ws_alpha"]
-    assert len(result["objectives"]) == 2
+    assert [o["objective_id"] for o in result["objectives"]] == sorted(
+        [world["obj_1"], world["obj_2"]]
+    )
 
     by_obj = {item["objective_id"]: item for item in result["objectives"]}
+    obj_2_entry = by_obj[world["obj_2"]]
+    assert obj_2_entry["consolidated_attempt_count"] == 2
+    assert obj_2_entry["latest_attainment"] == "COMPLETE"
+
     obj_1_entry = by_obj[world["obj_1"]]
     assert obj_1_entry["objective_title"] == "Explain HTTP idempotency"
     assert obj_1_entry["consolidated_attempt_count"] == 2
@@ -576,6 +599,147 @@ def test_mastery_multi_attempt_chronological_history_and_latest_attainment(
     assert history[1]["consolidated_at"] == "2026-12-27T02:20:00Z"
     assert history[1]["attainment"] == "COMPLETE"
     assert isinstance(history[1]["rationale"], str) and history[1]["rationale"].strip()
+
+
+def test_mastery_downward_attainment_regression(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+    mastery_svc = _make_mastery_service(db_conn, session)
+
+    att_1, _ = _create_evaluated_attempt(
+        session,
+        eval_svc,
+        world,
+        submit_all=True,
+        c1=("COMPLETE", "SUBMITTED"),
+        c2=("COMPLETE", "SUBMITTED"),
+        c3=("COMPLETE", "SUBMITTED"),
+    )
+    clocks.wall_iso = "2026-12-27T01:10:00Z"
+    interaction_svc.consolidate(att_1)
+
+    clocks.wall_iso = "2026-12-27T02:00:00Z"
+    att_2, _ = _create_evaluated_attempt(session, eval_svc, world)
+    clocks.wall_iso = "2026-12-27T02:20:00Z"
+    interaction_svc.consolidate(att_2)
+
+    result = mastery_svc.query(
+        scope="workspace",
+        workspace_id=world["ws_alpha"],
+        objective_id=world["obj_1"],
+    )
+    entry = result["objectives"][0]
+    assert entry["consolidated_attempt_count"] == 2
+    assert entry["latest_attainment"] == "PARTIAL"
+    assert [h["attainment"] for h in entry["evidence_history"]] == ["COMPLETE", "PARTIAL"]
+
+
+def test_mastery_same_timestamp_tie_breaks_by_consolidation_id(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+    mastery_svc = _make_mastery_service(db_conn, session)
+
+    att_1, _ = _create_evaluated_attempt(
+        session,
+        eval_svc,
+        world,
+        submit_all=True,
+        c1=("COMPLETE", "SUBMITTED"),
+        c2=("COMPLETE", "SUBMITTED"),
+        c3=("COMPLETE", "SUBMITTED"),
+    )
+    att_2, _ = _create_evaluated_attempt(session, eval_svc, world)
+    clocks.wall_iso = "2026-12-27T03:00:00Z"
+    interaction_svc.consolidate(att_1)
+    interaction_svc.consolidate(att_2)
+
+    cons_1 = _get_consolidation_row(db_conn, att_1)["consolidation_id"]
+    cons_2 = _get_consolidation_row(db_conn, att_2)["consolidation_id"]
+    # Disable FKs briefly to rewrite primary/foreign consolidation_id deterministically.
+    db_conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        db_conn.execute(
+            "UPDATE consolidated_interactions SET consolidation_id = 'cons-a' "
+            "WHERE consolidation_id = ?",
+            (cons_1,),
+        )
+        db_conn.execute(
+            "UPDATE consolidated_objective_evidence SET consolidation_id = 'cons-a' "
+            "WHERE consolidation_id = ?",
+            (cons_1,),
+        )
+        db_conn.execute(
+            "UPDATE consolidated_interactions SET consolidation_id = 'cons-b' "
+            "WHERE consolidation_id = ?",
+            (cons_2,),
+        )
+        db_conn.execute(
+            "UPDATE consolidated_objective_evidence SET consolidation_id = 'cons-b' "
+            "WHERE consolidation_id = ?",
+            (cons_2,),
+        )
+        db_conn.commit()
+    finally:
+        db_conn.execute("PRAGMA foreign_keys = ON")
+
+    result = mastery_svc.query(
+        scope="workspace",
+        workspace_id=world["ws_alpha"],
+        objective_id=world["obj_1"],
+    )
+    entry = result["objectives"][0]
+    assert [h["consolidation_id"] for h in entry["evidence_history"]] == ["cons-a", "cons-b"]
+    assert entry["latest_attainment"] == "PARTIAL"
+
+
+def test_mastery_sorts_mixed_whole_and_fractional_second_timestamps(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    interaction_svc = _make_interaction_service(db_conn, session, clocks=clocks)
+    mastery_svc = _make_mastery_service(db_conn, session)
+
+    att_whole, _ = _create_evaluated_attempt(
+        session,
+        eval_svc,
+        world,
+        submit_all=True,
+        c1=("COMPLETE", "SUBMITTED"),
+        c2=("COMPLETE", "SUBMITTED"),
+        c3=("COMPLETE", "SUBMITTED"),
+    )
+    clocks.wall_iso = "2026-12-27T07:35:00Z"
+    interaction_svc.consolidate(att_whole)
+
+    att_frac, _ = _create_evaluated_attempt(session, eval_svc, world)
+    clocks.wall_iso = "2026-12-27T07:35:00.123456Z"
+    interaction_svc.consolidate(att_frac)
+
+    result = mastery_svc.query(
+        scope="workspace",
+        workspace_id=world["ws_alpha"],
+        objective_id=world["obj_1"],
+    )
+    entry = result["objectives"][0]
+    assert [h["consolidated_at"] for h in entry["evidence_history"]] == [
+        "2026-12-27T07:35:00Z",
+        "2026-12-27T07:35:00.123456Z",
+    ]
+    assert entry["latest_attainment"] == "PARTIAL"
+    assert entry["latest_consolidated_at"] == "2026-12-27T07:35:00.123456Z"
 
 
 def test_mastery_workspace_scope_vs_all_scope(
@@ -731,22 +895,25 @@ def test_mastery_objective_id_filters_to_single_objective_with_evidence(
 
 
 @pytest.mark.parametrize(
-    ("scope", "workspace_key"),
+    ("scope", "workspace_key", "raw_workspace_id"),
     [
-        ("workspace", None),
-        ("all", "ws_alpha"),
+        ("workspace", None, None),
+        ("workspace", None, "   "),
+        ("all", "ws_alpha", None),
+        ("bogus", None, None),
     ],
 )
 def test_mastery_invalid_scope_mismatch_raises_validation_error_exit_2(
     db_conn: sqlite3.Connection,
     clocks: _FakeClocks,
     world: dict[str, str],
-    scope: Literal["workspace", "all"],
+    scope: Any,
     workspace_key: str | None,
+    raw_workspace_id: str | None,
 ) -> None:
     session = _make_session_service(db_conn, clocks=clocks)
     mastery_svc = _make_mastery_service(db_conn, session)
-    workspace_id = world[workspace_key] if workspace_key is not None else None
+    workspace_id = world[workspace_key] if workspace_key is not None else raw_workspace_id
 
     with pytest.raises(IpcDomainError) as exc_info:
         mastery_svc.query(
@@ -997,3 +1164,106 @@ def test_export_corrupt_evaluation_json_does_not_break_include_evaluation_false(
     attempt = Attempt.model_validate(exported["attempt"])
     assert attempt.attempt_id == attempt_id
     assert exported["evaluation"] is None
+
+
+def test_export_completed_terminal_attempt_includes_all_submitted_responses(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    export_svc = _make_export_service(db_conn, session)
+
+    started = session.start(world["timed_asmt"], world["ws_alpha"])
+    attempt_id: str = started["attempt_id"]
+    session.submit_response(attempt_id, "q1", "Repeating PUT leaves state unchanged.")
+    session.submit_response(attempt_id, "q2", ["get", "put"])
+    session.submit_response(attempt_id, "q3", "PUT is idempotent; POST is generally not.")
+    session.complete_attempt(attempt_id)
+
+    exported = export_svc.export_attempt(attempt_id)
+    attempt = Attempt.model_validate(exported["attempt"])
+    assert attempt.status == "COMPLETED"
+    assert [r.response_status for r in attempt.responses] == [
+        "SUBMITTED",
+        "SUBMITTED",
+        "SUBMITTED",
+    ]
+
+
+@pytest.mark.parametrize("mismatch_field", ["attempt_id", "assessment_id"])
+def test_export_mismatched_evaluation_ids_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    mismatch_field: str,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    eval_svc = _make_evaluation_service(db_conn, session, clocks=clocks)
+    export_svc = _make_export_service(db_conn, session)
+
+    attempt_id, payload = _create_evaluated_attempt(session, eval_svc, world)
+    bad_payload = copy.deepcopy(payload)
+    bad_payload[mismatch_field] = f"other-{mismatch_field}"
+    db_conn.execute(
+        "UPDATE evaluations SET evaluation_json = ? WHERE attempt_id = ?",
+        (json.dumps(bad_payload), attempt_id),
+    )
+    db_conn.commit()
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        export_svc.export_attempt(attempt_id, include_evaluation=True)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+def test_export_corrupt_attempt_row_raises_corrupt_exit_12(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    export_svc = _make_export_service(db_conn, session)
+
+    attempt_id = _create_closed_attempt(session, world)
+    real_get = queries.get_attempt_by_id
+
+    def fake_get(conn: sqlite3.Connection, att_id: str) -> dict[str, Any] | None:
+        row = real_get(conn, att_id)
+        if row is not None and att_id == attempt_id:
+            return {**row, "accumulated_active_ns": -1}
+        return row
+
+    monkeypatch.setattr(queries, "get_attempt_by_id", fake_get)
+
+    with pytest.raises(IpcDomainError) as exc_info:
+        export_svc.export_attempt(attempt_id)
+    assert exc_info.value.code == "CORRUPT"
+    assert exc_info.value.exit_code == 12
+
+
+def test_export_null_payload_json_returns_none_payload(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
+    session = _make_session_service(db_conn, clocks=clocks)
+    export_svc = _make_export_service(db_conn, session)
+
+    attempt_id = _create_closed_attempt(session, world)
+    db_conn.execute(
+        """
+        UPDATE attempt_responses
+        SET payload_json = NULL
+        WHERE attempt_id = ? AND question_id = ?
+        """,
+        (attempt_id, "q3"),
+    )
+    db_conn.commit()
+
+    exported = export_svc.export_attempt(attempt_id)
+    attempt = Attempt.model_validate(exported["attempt"])
+    by_q = {resp.question_id: resp for resp in attempt.responses}
+    assert by_q["q3"].response_status == "UNANSWERED"
+    assert by_q["q3"].payload is None
