@@ -35,7 +35,7 @@ Collapse the assessment engine and learning registry into a **single unified loc
    - Privileged host provisioning, DB schema migration, and backup restore are excluded from agent-facing `learningctl` and confined to admin tooling.
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
-- **`DEF-03`:** Exact session capability token transport (launch-URL bootstrap to `HttpOnly` cookie vs. custom header), token entropy, HTTP error status codes, and optional idle/disconnect pause-timeout mechanics.
+- **`DEF-03` *(HTTP/Cookie Contract Implemented; Idle Timeout Deferred)*:** Single-use 256-bit `GET /session/bootstrap?token=...` redemption to `HttpOnly; SameSite=Strict; Path=/` cookie (`lms_session`), strict `Host`/`Origin`/`Sec-Fetch-Site`/CSP middleware, streaming `413` body cap, and HTTP error status codes (`400`/`403`/`404`/`409`/`413`/`422`/`503`) are implemented in `src/live_quiz/http/app.py`. Optional idle/disconnect pause-timeout mechanics remain deferred.
 - **`DEF-04` *(Implemented)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), runtime CLI commands, and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
 - **`DEF-05`:** Exact systemd `.socket`/`.service`/`.timer` directives, UDS path/group/modes, XDG runtime/state paths, admin migrate/restore tooling, and backup retention/external sync target. *(Private UDS IPC wire framing — `ipc_version: 1`, 4-byte big-endian length prefix, 16 MiB cap — is implemented in `src/live_quiz/ipc/protocol.py`.)*
 

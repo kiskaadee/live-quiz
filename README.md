@@ -2,7 +2,7 @@
 
 Unified local LMS (`lmsd` + `learningctl` + bundled SPA) and portable AI assessment skills.
 
-> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)), private UDS IPC and core CLI ([PR #11](https://github.com/kiskaadee/live-quiz/pull/11)), subprocess E2E and GitHub Actions CI ([PR #13](https://github.com/kiskaadee/live-quiz/pull/13)), session lifecycle, monotonic timing, and UDS rubric gating ([PR #14](https://github.com/kiskaadee/live-quiz/pull/14)), and debrief interactions, reversible abandonment, atomic consolidation, mastery queries, and rubric-free export ([PR #15](https://github.com/kiskaadee/live-quiz/pull/15)) are implemented on `main`. The FastAPI loopback server and offline SPA (`#5`), systemd packaging (`M2`), and `skills/` (`M3`) are next on the roadmap.
+> **Status:** Early Alpha (Milestone 1 Complete). Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)), private UDS IPC and core CLI ([PR #11](https://github.com/kiskaadee/live-quiz/pull/11)), subprocess E2E and GitHub Actions CI ([PR #13](https://github.com/kiskaadee/live-quiz/pull/13)), session lifecycle, monotonic timing, and UDS rubric gating ([PR #14](https://github.com/kiskaadee/live-quiz/pull/14)), debrief interactions, reversible abandonment, atomic consolidation, mastery queries, and rubric-free export ([PR #15](https://github.com/kiskaadee/live-quiz/pull/15)), and the hardened loopback FastAPI server, offline Vite SPA, and Playwright browser E2E suite ([PR #16](https://github.com/kiskaadee/live-quiz/pull/16)) are implemented on `main`. Systemd packaging (`M2`) and `skills/` (`M3`) are next on the roadmap.
 
 ## Overview
 
@@ -23,7 +23,7 @@ flowchart LR
     Skills -.->|"offline validate"| Val["Pydantic strict=True\nextra=forbid"]
     IPC --> Daemon["lmsd Daemon"]
     Daemon --> DB[("Single SQLite DB\nWAL · 0600 · FKs ON")]
-    Daemon -->|"Public Q DTOs only\nloopback HTTP + token"| SPA["Offline Browser SPA\n(planned)"]
+    Daemon -->|"Public Q DTOs only\nloopback HTTP + token"| SPA["Offline Browser SPA"]
 ```
 
 ### Hard Architectural Boundaries
@@ -38,11 +38,13 @@ flowchart LR
 ```text
 src/live_quiz/
   cli.py            # learningctl CLI (init, status, validate, catalog, observe, assessment, session, evaluate, interaction, mastery, export)
-  daemon.py         # lmsd daemon (startup checks, reconcile, checkpoint loop, private UDS server)
+  daemon.py         # lmsd daemon (startup checks, reconcile, checkpoint loop, private UDS & loopback HTTP servers)
+  http/             # Hardened loopback FastAPI app (Host/Origin/CSP middleware, bootstrap cookie, public DTO routes)
   ipc/              # Private AF_UNIX length-prefixed JSON IPC protocol, server, and client
   schemas/          # Strict Pydantic v2 contracts and JSON Schema export
   services/         # Core daemon services (workspaces, catalog, observe, assessment, session, evaluation, interaction, mastery, export)
   store/            # Unified SQLite store, queries, migrations, health checks, reconcile, backups
+web/                # Offline Vite + React + TypeScript quiz SPA (builds into src/live_quiz/web/dist/)
 schemas/            # Exported JSON Schemas (assessment contracts + schemas/cli/)
 docs/
   architecture.md           # Full system architecture specification
@@ -62,13 +64,16 @@ Requires **Python 3.11+**, [`uv`](https://docs.astral.sh/uv/), and **Linux** (pr
 # Install dependencies (including dev tools)
 uv sync
 
+# Build the offline quiz SPA into src/live_quiz/web/dist/ (required for browser E2E)
+npm --prefix web ci && npm --prefix web run build
+
 # Run the quality gates
 uv run pytest
 uv run ruff check .
 uv run pyright
 ```
 
-`pyproject.toml` exposes the `lmsd` and `learningctl` console scripts covering daemon lifecycle, workspace, catalog, observation, offline validation, assessment registration/listing, session timing, evaluation rubric gating, debrief interactions, consolidation, mastery queries, and rubric-free export (loopback HTTP/SPA delivery is planned in `#5`, systemd packaging in `M2`, and `skills/` in `M3`).
+`pyproject.toml` exposes the `lmsd` and `learningctl` console scripts covering daemon lifecycle, workspace, catalog, observation, offline validation, assessment registration/listing, session timing, evaluation rubric gating, debrief interactions, consolidation, mastery queries, rubric-free export, and loopback HTTP/SPA quiz delivery (systemd packaging is planned in `M2` and `skills/` in `M3`).
 
 ## Documentation
 
