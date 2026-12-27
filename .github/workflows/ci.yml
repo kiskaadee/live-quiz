@@ -31,8 +31,21 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Vite SPA
+        run: npm --prefix web ci && npm --prefix web run build
+
       - name: Install locked dependencies
         run: uv sync --locked --group dev
+
+      - name: Install Playwright Chromium
+        run: uv run playwright install --with-deps chromium
 
       - name: Lint (ruff)
         run: uv run ruff check .
