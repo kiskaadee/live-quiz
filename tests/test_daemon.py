@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import os
 import socket
 import sqlite3
 from pathlib import Path
@@ -737,7 +739,9 @@ def test_daemon_mounts_ipv6_http_server_and_redeems_launch_url(tmp_path: Path) -
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
             probe.bind(("::1", 0))
     except OSError as exc:
-        pytest.skip(f"IPv6 loopback unavailable in this environment: {exc}")
+        if exc.errno in {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT}:
+            pytest.skip(f"IPv6 loopback unavailable in this environment: {exc}")
+        raise
 
     db_path = tmp_path / "lms.sqlite3"
     socket_path = tmp_path / "lmsd.sock"
@@ -847,6 +851,17 @@ def test_daemon_start_rolls_back_ipc_and_db_when_http_bind_fails(
                 await daemon.start()
 
             assert not socket_path.exists()
+            # Assert no open FD still references the DB file (fails if conn.close() was skipped).
+            proc_fd = Path("/proc/self/fd")
+            if proc_fd.is_dir():
+                resolved_db = db_path.resolve()
+                leaked_fds: list[str] = []
+                for entry in proc_fd.iterdir():
+                    with contextlib.suppress(OSError):
+                        target = Path(os.readlink(entry))
+                        if target == resolved_db:
+                            leaked_fds.append(f"{entry.name} -> {target}")
+                assert not leaked_fds, f"Database FD leaked after failed start(): {leaked_fds}"
             # Observable DB rollback check: DB can be reopened and written without stale lock.
             reopened = open_verified_connection(db_path)
             try:

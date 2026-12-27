@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -354,6 +355,48 @@ def client(session_service: SessionService, static_dir: Path) -> Iterator[_SyncA
         yield test_client
 
 
+def _raw_asgi_request(
+    app: FastAPI,
+    *,
+    method: str,
+    path: str,
+    raw_headers: list[tuple[bytes, bytes]],
+    chunks: list[bytes],
+) -> tuple[int, dict[str, Any]]:
+    messages: list[MutableMapping[str, Any]] = []
+    chunk_iter = iter(chunks or [b""])
+
+    async def _call() -> None:
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": raw_headers,
+        }
+
+        async def _receive() -> dict[str, Any]:
+            body = next(chunk_iter, b"")
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def _send(message: MutableMapping[str, Any]) -> None:
+            messages.append(message)
+
+        await app(scope, _receive, _send)
+
+    asyncio.run(_call())
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body_bytes = b"".join(
+        bytes(m.get("body", b"")) for m in messages if m["type"] == "http.response.body"
+    )
+    payload: dict[str, Any] = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+    return int(start["status"]), payload
+
+
 def _bootstrap_client(
     client: _SyncAsgiClient,
     session_service: SessionService,
@@ -425,7 +468,7 @@ class TestHostAndOriginAllowlist:
         assert resp.status_code == 403
         _assert_csp_headers(resp.headers)
 
-    def test_missing_and_duplicate_host_or_origin_headers_rejected(
+    def test_duplicate_host_or_origin_headers_rejected(
         self,
         client: _SyncAsgiClient,
     ) -> None:
@@ -441,7 +484,7 @@ class TestHostAndOriginAllowlist:
             headers=[
                 ("host", "127.0.0.1:8765"),
                 ("origin", "http://127.0.0.1:8765"),
-                ("origin", "http://evil.com"),
+                ("origin", "http://127.0.0.1:8765"),
             ],
         )
         assert dup_origin.status_code == 403
@@ -490,11 +533,31 @@ class TestHostAndOriginAllowlist:
         start = next(m for m in messages if m["type"] == "http.response.start")
         assert start["status"] == 403
 
-    def test_cross_site_sec_fetch_site_rejected_on_put(
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("PUT", "/api/session/responses/q1", {"payload": "draft", "status": "DRAFT"}),
+            ("POST", "/api/session/pause", None),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "sec_fetch_headers",
+        [
+            [("sec-fetch-site", "cross-site")],
+            [("sec-fetch-site", "same-site")],
+            [("sec-fetch-site", "none")],
+            [("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-origin")],
+        ],
+    )
+    def test_disallowed_sec_fetch_site_rejected(
         self,
         client: _SyncAsgiClient,
         session_service: SessionService,
         world: dict[str, str],
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        sec_fetch_headers: list[tuple[str, str]],
     ) -> None:
         _bootstrap_client(
             client,
@@ -502,12 +565,39 @@ class TestHostAndOriginAllowlist:
             assessment_id=world["untimed_assessment_id"],
             workspace_id=world["workspace_id"],
         )
-        resp = client.put(
-            "/api/session/responses/q1",
-            json={"payload": "draft", "status": "DRAFT"},
-            headers={"sec-fetch-site": "cross-site"},
-        )
+        resp = client.request(method, path, json=body, headers=sec_fetch_headers)
         assert resp.status_code == 403
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("PUT", "/api/session/responses/q1", {"payload": "draft", "status": "DRAFT"}),
+            ("POST", "/api/session/pause", None),
+        ],
+    )
+    def test_same_origin_sec_fetch_site_allowed(
+        self,
+        client: _SyncAsgiClient,
+        session_service: SessionService,
+        world: dict[str, str],
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+    ) -> None:
+        _bootstrap_client(
+            client,
+            session_service,
+            assessment_id=world["untimed_assessment_id"],
+            workspace_id=world["workspace_id"],
+        )
+        resp = client.request(
+            method,
+            path,
+            json=body,
+            headers=[("sec-fetch-site", "same-origin")],
+        )
+        assert resp.status_code != 403
+        assert resp.status_code == 200
 
     @pytest.mark.parametrize(
         "bad_origin",
@@ -958,6 +1048,85 @@ class TestPublicSessionRoutes:
             json={"payload": "oops", "status": "DRAFT"},
         )
         assert downgrade.status_code == 409
+
+    @pytest.mark.parametrize(
+        "extra_headers",
+        [
+            [],
+            [(b"content-length", b"10")],
+        ],
+    )
+    def test_oversized_body_without_or_under_reported_content_length_returns_413(
+        self,
+        session_service: SessionService,
+        static_dir: Path,
+        world: dict[str, str],
+        extra_headers: list[tuple[bytes, bytes]],
+    ) -> None:
+        app = create_app(session_service, host="127.0.0.1", port=8765, static_dir=static_dir)
+        with _SyncAsgiClient(app, base_url="http://127.0.0.1:8765") as test_client:
+            _started, cookie_val = _bootstrap_client(
+                test_client,
+                session_service,
+                assessment_id=world["untimed_assessment_id"],
+                workspace_id=world["workspace_id"],
+            )
+        headers: list[tuple[bytes, bytes]] = [
+            (b"host", b"127.0.0.1:8765"),
+            (b"content-type", b"application/json"),
+            (b"cookie", f"lms_session={cookie_val}".encode("ascii")),
+            *extra_headers,
+        ]
+        status, body = _raw_asgi_request(
+            app,
+            method="PUT",
+            path="/api/session/responses/q1",
+            raw_headers=headers,
+            chunks=[b"a" * (2 * 1024 * 1024 + 1)],
+        )
+        assert status == 413
+        assert body["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+    @pytest.mark.parametrize(
+        "content_length_headers",
+        [
+            [(b"content-length", b"abc")],
+            [(b"content-length", b"-1")],
+            [(b"content-length", b"+10")],
+            [(b"content-length", b"1_000")],
+            [(b"content-length", b"10"), (b"content-length", b"10")],
+        ],
+    )
+    def test_invalid_or_duplicate_content_length_returns_400(
+        self,
+        session_service: SessionService,
+        static_dir: Path,
+        world: dict[str, str],
+        content_length_headers: list[tuple[bytes, bytes]],
+    ) -> None:
+        app = create_app(session_service, host="127.0.0.1", port=8765, static_dir=static_dir)
+        with _SyncAsgiClient(app, base_url="http://127.0.0.1:8765") as test_client:
+            _started, cookie_val = _bootstrap_client(
+                test_client,
+                session_service,
+                assessment_id=world["untimed_assessment_id"],
+                workspace_id=world["workspace_id"],
+            )
+        headers: list[tuple[bytes, bytes]] = [
+            (b"host", b"127.0.0.1:8765"),
+            (b"content-type", b"application/json"),
+            (b"cookie", f"lms_session={cookie_val}".encode("ascii")),
+            *content_length_headers,
+        ]
+        status, body = _raw_asgi_request(
+            app,
+            method="PUT",
+            path="/api/session/responses/q1",
+            raw_headers=headers,
+            chunks=[b"{}"],
+        )
+        assert status == 400
+        assert body["error"]["code"] == "VALIDATION_ERROR"
 
     def test_rubric_secrets_absent_across_bootstrap_errors_and_static_assets(
         self,
