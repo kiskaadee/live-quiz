@@ -36,7 +36,7 @@ Collapse the assessment engine and learning registry into a **single unified loc
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
 - **`DEF-03`:** Exact session capability token transport (launch-URL bootstrap to `HttpOnly` cookie vs. custom header), token entropy, HTTP error status codes, and optional idle/disconnect pause-timeout mechanics.
-- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#3`–`#4`)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
+- **`DEF-04` *(Implemented)*:** `.learning-workspace` metadata, `learningctl` subcommand/flag grammar, JSON error/response schemas (`schemas/cli/`), runtime CLI commands, and [`docs/learningctl.md`](../learningctl.md) are implemented on `main`.
 - **`DEF-05`:** Exact systemd `.socket`/`.service`/`.timer` directives, UDS path/group/modes, XDG runtime/state paths, admin migrate/restore tooling, and backup retention/external sync target. *(Private UDS IPC wire framing — `ipc_version: 1`, 4-byte big-endian length prefix, 16 MiB cap — is implemented in `src/live_quiz/ipc/protocol.py`.)*
 
 ## Alternatives Considered

@@ -2,7 +2,7 @@
 
 Unified local LMS (`lmsd` + `learningctl` + bundled SPA) and portable AI assessment skills.
 
-> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)), and the private UDS IPC layer, core services, `lmsd` daemon skeleton, and `learningctl` CLI (`init`, `status`, offline `validate`, `catalog`, `observe`, `assessment register`/`list`; [PR #11](https://github.com/kiskaadee/live-quiz/pull/11)) are implemented on `main`. Session lifecycle and rubric gating (`#3`), debrief interactions/mastery/export (`#4`), the FastAPI loopback server and offline SPA (`#5`), systemd packaging (`M2`), and `skills/` (`M3`) are next on the roadmap.
+> **Status:** Early Alpha. Architecture specs, ADRs, strict Pydantic v2 contracts (`DEF-01` / `DEF-04`), exported JSON Schemas, the unified SQLite persistence store (`src/live_quiz/store/`, [PR #8](https://github.com/kiskaadee/live-quiz/pull/8)), private UDS IPC and core CLI ([PR #11](https://github.com/kiskaadee/live-quiz/pull/11)), subprocess E2E and GitHub Actions CI ([PR #13](https://github.com/kiskaadee/live-quiz/pull/13)), session lifecycle, monotonic timing, and UDS rubric gating ([PR #14](https://github.com/kiskaadee/live-quiz/pull/14)), and debrief interactions, reversible abandonment, atomic consolidation, mastery queries, and rubric-free export ([PR #15](https://github.com/kiskaadee/live-quiz/pull/15)) are implemented on `main`. The FastAPI loopback server and offline SPA (`#5`), systemd packaging (`M2`), and `skills/` (`M3`) are next on the roadmap.
 
 ## Overview
 
@@ -37,11 +37,11 @@ flowchart LR
 
 ```text
 src/live_quiz/
-  cli.py            # learningctl CLI (init, status, validate, catalog, observe, assessment)
-  daemon.py         # lmsd daemon skeleton (startup checks, reconcile, private UDS server)
+  cli.py            # learningctl CLI (init, status, validate, catalog, observe, assessment, session, evaluate, interaction, mastery, export)
+  daemon.py         # lmsd daemon (startup checks, reconcile, checkpoint loop, private UDS server)
   ipc/              # Private AF_UNIX length-prefixed JSON IPC protocol, server, and client
   schemas/          # Strict Pydantic v2 contracts and JSON Schema export
-  services/         # Core daemon service handlers (workspaces, catalog, observe, register)
+  services/         # Core daemon services (workspaces, catalog, observe, assessment, session, evaluation, interaction, mastery, export)
   store/            # Unified SQLite store, queries, migrations, health checks, reconcile, backups
 schemas/            # Exported JSON Schemas (assessment contracts + schemas/cli/)
 docs/
@@ -68,7 +68,7 @@ uv run ruff check .
 uv run pyright
 ```
 
-`pyproject.toml` exposes the `lmsd` and `learningctl` console scripts (currently covering daemon lifecycle, workspace, catalog, observation, offline validation, and assessment registration/listing; session, evaluation, debrief, and HTTP/SPA features are planned in `#3`–`#5`).
+`pyproject.toml` exposes the `lmsd` and `learningctl` console scripts covering daemon lifecycle, workspace, catalog, observation, offline validation, assessment registration/listing, session timing, evaluation rubric gating, debrief interactions, consolidation, mastery queries, and rubric-free export (loopback HTTP/SPA delivery is planned in `#5`, systemd packaging in `M2`, and `skills/` in `M3`).
 
 ## Documentation
 

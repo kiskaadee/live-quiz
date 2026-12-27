@@ -31,7 +31,7 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
    - **Three Persisted Dispositions:** Every post-attempt interaction holds one persisted disposition:
      - `OPEN`: Active pre-consolidation interaction (carries a lightweight nullable `deferred_at` timestamp when the learner defers debrief, so `tutor` can track deferred debriefs without extra persisted states).
      - `CONSOLIDATED`: Finalized canonical mastery record.
-     - `ABANDONED`: Reversible disposition hidden from default `learningctl status` and `--all` (discoverable via an explicit opt-in listing mode in `DEF-04`), retaining its payloads without automatic revival; reconsideration back to `OPEN` or starting a new attempt requires an explicit learner request.
+     - `ABANDONED`: Reversible disposition hidden from default `learningctl status` and `--all` (discoverable via `--include-abandoned`), retaining its payloads without automatic revival; reconsideration back to `OPEN` or starting a new attempt requires an explicit learner request.
    - **Derived Read-Only Sub-Phases:** For `OPEN` interactions, `learningctl status` derives the sub-phase purely from unified DB state with zero mutation:
      - `awaiting_evaluation`: Terminal attempt exists in the DB, `evaluation` row for `attempt_id` is absent.
      - `awaiting_debrief`: Both terminal attempt and `evaluation` row for `attempt_id` exist.
@@ -46,7 +46,7 @@ Persist all assessment definitions, active/paused sessions, pre-consolidation re
 
 ### Deferred Implementation Boundaries (Explicitly Unresolved)
 - **`DEF-03`:** Optional session idle/disconnect pause-timeout mechanics.
-- **`DEF-04` *(Contract & Schemas Implemented; Runtime CLI Pending M1 `#3`–`#4`)*:** `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, opt-in `ABANDONED` listing flag), structured debrief checkpoint schema, and read-only JSON export contract are specified in [`docs/learningctl.md`](../learningctl.md) and `schemas/cli/`.
+- **`DEF-04` *(Implemented)*:** `learningctl status` JSON schema (including `deferred_at`, derived `awaiting_evaluation`/`awaiting_debrief` fields, `--include-abandoned`), structured debrief checkpoint schema, read-only JSON export contract, and runtime CLI commands are specified in [`docs/learningctl.md`](../learningctl.md) and `schemas/cli/` and implemented on `main`.
 - **`DEF-05`:** Exact systemd `.timer` backup schedule, retention count, admin migrate/restore commands, and optional external off-host backup encryption/sync (`age`/`restic`).
 
 ## Alternatives Considered
