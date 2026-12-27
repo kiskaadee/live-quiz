@@ -31,6 +31,9 @@ from live_quiz.schemas.contracts import (
 )
 from live_quiz.services._common import new_id, utc_now_iso, write_transaction
 from live_quiz.services.evaluation import EvaluationService
+from live_quiz.services.export import ExportService
+from live_quiz.services.interaction import InteractionService
+from live_quiz.services.mastery import MasteryService
 from live_quiz.services.session import SessionService
 from live_quiz.store import queries
 
@@ -116,6 +119,13 @@ class CoreService:
             self._session,
             wall_clock=self._clock,
         )
+        self._interaction = InteractionService(
+            conn,
+            self._session,
+            wall_clock=self._clock,
+        )
+        self._mastery = MasteryService(conn, self._session)
+        self._export = ExportService(conn, self._session)
 
     @property
     def session_service(self) -> SessionService:
@@ -126,6 +136,21 @@ class CoreService:
     def evaluation_service(self) -> EvaluationService:
         """Return the daemon's evaluation service."""
         return self._evaluation
+
+    @property
+    def interaction_service(self) -> InteractionService:
+        """Return the daemon's post-attempt interaction lifecycle service."""
+        return self._interaction
+
+    @property
+    def mastery_service(self) -> MasteryService:
+        """Return the daemon's canonical mastery query service."""
+        return self._mastery
+
+    @property
+    def export_service(self) -> ExportService:
+        """Return the daemon's rubric-free attempt export service."""
+        return self._export
 
     def dispatch(self, request: IpcRequest) -> dict[str, Any]:
         """Route a validated IpcRequest to the matching domain handler."""
@@ -144,6 +169,14 @@ class CoreService:
             "session.close_early": self._session_close_early,
             "evaluate.fetch": self._evaluate_fetch,
             "evaluate.submit": self._evaluate_submit,
+            "interaction.show": self._interaction_show,
+            "interaction.defer": self._interaction_defer,
+            "interaction.checkpoint": self._interaction_checkpoint,
+            "interaction.abandon": self._interaction_abandon,
+            "interaction.reopen": self._interaction_reopen,
+            "interaction.consolidate": self._interaction_consolidate,
+            "mastery.query": self._mastery_query,
+            "export.attempt": self._export_attempt,
         }
         handler = handlers.get(request.method)
         if handler is None:
@@ -529,3 +562,99 @@ class CoreService:
                 "Parameter 'evaluation' is required and must not be null",
             )
         return self._evaluation.submit(attempt_id, raw_evaluation)
+
+    def _interaction_show(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._interaction.show(attempt_id)
+
+    def _interaction_defer(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._interaction.defer(attempt_id)
+
+    def _interaction_checkpoint(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        stage = _require_non_empty_str(params, "stage")
+        summary = _require_non_empty_str(params, "summary")
+        open_probes = _optional_str_list(params, "open_probes")
+        return self._interaction.checkpoint(
+            attempt_id,
+            stage=stage,
+            summary=summary,
+            open_probes=open_probes,
+        )
+
+    def _interaction_abandon(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        reason = _optional_str(params, "reason")
+        return self._interaction.abandon(attempt_id, reason=reason)
+
+    def _interaction_reopen(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        return self._interaction.reopen(attempt_id)
+
+    def _interaction_consolidate(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        raw_observations: Any = params.get("observations")
+        # Why: require an exact dict so lists/scalars/subclasses fail closed with VALIDATION_ERROR.
+        if raw_observations is not None and type(raw_observations) is not dict:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "Parameter 'observations' must be a JSON object or null",
+            )
+        return self._interaction.consolidate(
+            attempt_id,
+            observations=cast(dict[str, Any] | None, raw_observations),
+        )
+
+    def _mastery_query(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_scope: Any = params.get("scope")
+        raw_all: Any = params.get("all")
+        if raw_scope is not None:
+            if not isinstance(raw_scope, str) or raw_scope not in {"workspace", "all"}:
+                raise IpcDomainError(
+                    "VALIDATION_ERROR",
+                    "Parameter 'scope' must be 'workspace' or 'all'",
+                )
+            if raw_all is not None:
+                explicit_all = _optional_bool(params, "all")
+                if (raw_scope == "all") != explicit_all:
+                    raise IpcDomainError(
+                        "VALIDATION_ERROR",
+                        f"Parameter 'scope' ('{raw_scope}') contradicts 'all' ({explicit_all})",
+                    )
+            is_all = raw_scope == "all"
+        else:
+            is_all = _optional_bool(params, "all")
+
+        if is_all and params.get("workspace_id") is not None:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "scope='all' (or all=true) requires workspace_id to be null",
+            )
+
+        # Why: mastery.query accepts explicit scope='workspace'|'all' or boolean 'all';
+        # normalize before delegating to _resolve_scope to reuse workspace existence checks.
+        scope_params: dict[str, Any] = {
+            "all": is_all,
+            "workspace_id": params.get("workspace_id"),
+        }
+        scope, workspace_id = self._resolve_scope(scope_params)
+        objective_id = _optional_str(params, "objective_id")
+        if objective_id is not None and not objective_id.strip():
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "Parameter 'objective_id' must be a non-empty string or null",
+            )
+        return self._mastery.query(
+            scope=scope,
+            workspace_id=workspace_id,
+            objective_id=objective_id,
+        )
+
+    def _export_attempt(self, params: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = _require_non_empty_str(params, "attempt_id")
+        include_evaluation = _optional_bool(params, "include_evaluation", default=False)
+        return self._export.export_attempt(
+            attempt_id,
+            include_evaluation=include_evaluation,
+        )

@@ -12,7 +12,6 @@ from pydantic import ValidationError
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.schemas.base import UnsupportedSchemaVersionError
 from live_quiz.schemas.contracts import (
-    Attempt,
     Evaluation,
     Rubric,
     evaluations_equal,
@@ -21,7 +20,8 @@ from live_quiz.schemas.contracts import (
     validate_rubric,
 )
 from live_quiz.services._common import (
-    decode_stored_json,
+    load_aligned_evaluation,
+    load_validated_attempt,
     new_id,
     utc_now_iso,
     validate_stored,
@@ -50,10 +50,10 @@ def _resolve_existing_evaluation(
     attempt_id: str,
 ) -> dict[str, Any]:
     """Return idempotent metadata if stored evaluation matches, else raise conflict."""
-    existing_eval = validate_stored(
+    existing_eval = load_aligned_evaluation(
         existing["evaluation_json"],
-        validate_evaluation,
-        label="evaluation",
+        attempt_id=attempt_id,
+        assessment_id=evaluation.assessment_id,
     )
     if evaluations_equal(existing_eval, evaluation):
         return {
@@ -181,54 +181,7 @@ class EvaluationService:
             label="rubric",
         )
 
-        response_rows = queries.list_attempt_responses(self._conn, attempt_id)
-        responses_by_question = {row["question_id"]: row for row in response_rows}
-        responses: list[dict[str, Any]] = []
-        for question in questionnaire.questions:
-            row = responses_by_question.get(question.id)
-            if row is None:
-                responses.append(
-                    {
-                        "question_id": question.id,
-                        "objectives": list(question.objectives),
-                        "response_status": "UNANSWERED",
-                        "payload": None,
-                    }
-                )
-            else:
-                raw_payload: str | None = row["payload_json"]
-                responses.append(
-                    {
-                        "question_id": question.id,
-                        "objectives": list(question.objectives),
-                        "response_status": row["response_status"],
-                        "payload": (
-                            decode_stored_json(
-                                raw_payload,
-                                label=f"response payload for '{question.id}'",
-                            )
-                            if raw_payload is not None
-                            else None
-                        ),
-                    }
-                )
-
-        try:
-            attempt_model = Attempt.model_validate(
-                {
-                    "attempt_id": attempt["attempt_id"],
-                    "assessment_id": attempt["assessment_id"],
-                    "schema_version": attempt["schema_version"],
-                    "workspace_id": attempt["workspace_id"],
-                    "status": attempt["status"],
-                    "accumulated_active_ns": attempt["accumulated_active_ns"],
-                    "time_limit_ns": attempt["time_limit_ns"],
-                    "wall_clock_duration_ns": attempt["wall_clock_duration_ns"],
-                    "responses": responses,
-                }
-            )
-        except ValidationError as exc:
-            raise IpcDomainError("CORRUPT", f"Stored attempt is corrupt: {exc}") from exc
+        attempt_model = load_validated_attempt(self._conn, attempt, questionnaire)
         return {
             "attempt": attempt_model.model_dump(mode="json"),
             "rubric": rubric.model_dump(mode="json"),

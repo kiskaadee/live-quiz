@@ -723,3 +723,382 @@ def test_learningctl_cli_execution_does_not_load_sqlite3() -> None:
     assert isolation.returncode == 2, (
         f"rc={isolation.returncode}, stdout={isolation.stdout!r}, stderr={isolation.stderr!r}"
     )
+
+
+def _assert_no_rubric_anywhere(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in cast(dict[Any, Any], value).items():
+            assert key != "rubric", f"Unexpected 'rubric' key found in export payload: {key!r}"
+            _assert_no_rubric_anywhere(item)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            _assert_no_rubric_anywhere(item)
+
+
+def test_e2e_full_debrief_abandon_reopen_consolidate_mastery_export(tmp_path: Path) -> None:
+    """Exercise full T4 lifecycle via real lmsd and learningctl subprocesses."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+
+    with _running_lmsd_subprocess(tmp_path) as daemon:
+        rc, init_env, err = _run_learningctl(
+            ["init", "--name", "t4-e2e"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == "" and init_env["ok"] is True
+
+        rc, comp_env, err = _run_learningctl(
+            ["catalog", "add-competency", "--title", "Post-Attempt Debrief"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        competency_id = comp_env["data"]["competency_id"]
+
+        rc, obj_env, err = _run_learningctl(
+            [
+                "catalog",
+                "add-objective",
+                "--title",
+                "Consolidated Mastery Boundary",
+                "--evidence",
+                "Explain why only consolidated interactions enter mastery.",
+                "--competency-id",
+                competency_id,
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        consolidated_obj_id = obj_env["data"]["objective_id"]
+
+        # Second objective receives only a standalone observe and must be excluded from mastery.
+        rc, obs_obj_env, err = _run_learningctl(
+            [
+                "catalog",
+                "add-objective",
+                "--title",
+                "Observed Only Objective",
+                "--evidence",
+                "Standalone observation without assessment consolidation.",
+                "--competency-id",
+                competency_id,
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        observed_only_obj_id = obs_obj_env["data"]["objective_id"]
+
+        rc, obs_env, err = _run_learningctl(
+            [
+                "observe",
+                "--objective-id",
+                observed_only_obj_id,
+                "--kind",
+                "EXPLORED",
+                "--note",
+                "Standalone tutoring dialogue note",
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == "" and obs_env["ok"] is True
+
+        q_path, r_path = _write_dogfood_pair(fixtures_dir, consolidated_obj_id)
+        rc, reg_env, err = _run_learningctl(
+            [
+                "assessment",
+                "register",
+                "--questionnaire",
+                str(q_path),
+                "--rubric",
+                str(r_path),
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assessment_id = reg_env["data"]["assessment_id"]
+
+        rc, start_env, err = _run_learningctl(
+            ["session", "start", "--assessment-id", assessment_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        attempt_id = start_env["data"]["attempt_id"]
+
+        rc, close_env, err = _run_learningctl(
+            ["session", "close-early", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == "" and close_env["data"]["status"] == "CLOSED_EARLY"
+
+        rc, fetch_env, err = _run_learningctl(
+            ["evaluate", "fetch", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert len(fetch_env["data"]["rubric"]["criteria"]) == 2
+
+        evaluation: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "assessment_id": assessment_id,
+            "schema_version": 1,
+            "criterion_results": [
+                {
+                    "criterion_id": "c1",
+                    "question_id": "q1",
+                    "objective_id": consolidated_obj_id,
+                    "response_status": "UNANSWERED",
+                    "attainment": "NO_EVIDENCE",
+                    "draft_provenance_disclosed": False,
+                    "failure_mode": None,
+                    "misconception_hypothesis": None,
+                    "confidence": None,
+                    "debrief_probes": ["How does learningctl talk to SQLite?"],
+                },
+                {
+                    "criterion_id": "c2",
+                    "question_id": "q2",
+                    "objective_id": consolidated_obj_id,
+                    "response_status": "UNANSWERED",
+                    "attainment": "NO_EVIDENCE",
+                    "draft_provenance_disclosed": False,
+                    "failure_mode": None,
+                    "misconception_hypothesis": None,
+                    "confidence": None,
+                    "debrief_probes": ["What happens when .learning-workspace is copied?"],
+                },
+            ],
+        }
+        rc, submit_env, err = _run_learningctl(
+            ["evaluate", "submit", "--attempt-id", attempt_id, "--evaluation", "-"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+            stdin_text=json.dumps(evaluation),
+        )
+        assert rc == 0 and err == "" and submit_env["data"]["idempotent"] is False
+
+        rc, show_env, err = _run_learningctl(
+            ["interaction", "show", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert show_env["command"] == "interaction show"
+        assert show_env["data"]["interaction"]["disposition"] == "OPEN"
+        assert show_env["data"]["interaction"]["sub_phase"] == "awaiting_debrief"
+        assert show_env["data"]["evaluation"]["attempt_id"] == attempt_id
+
+        rc, defer_env, err = _run_learningctl(
+            ["interaction", "defer", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert defer_env["command"] == "interaction defer"
+        assert defer_env["data"]["disposition"] == "OPEN"
+        assert defer_env["data"]["deferred_at"] is not None
+
+        rc, cp_env, err = _run_learningctl(
+            [
+                "interaction",
+                "checkpoint",
+                "--attempt-id",
+                attempt_id,
+                "--stage",
+                "OVERVIEW",
+                "--summary",
+                "Identified key concepts to review.",
+                "--open-probe",
+                "Why is the CLI denied direct DB access?",
+                "--open-probe",
+                "Why must marker copies fail closed?",
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert cp_env["command"] == "interaction checkpoint"
+        assert cp_env["data"]["stage"] == "OVERVIEW"
+        assert cp_env["data"]["summary"] == "Identified key concepts to review."
+        assert cp_env["data"]["open_probes"] == [
+            "Why is the CLI denied direct DB access?",
+            "Why must marker copies fail closed?",
+        ]
+
+        rc, abandon_env, err = _run_learningctl(
+            [
+                "interaction",
+                "abandon",
+                "--attempt-id",
+                attempt_id,
+                "--reason",
+                "Pausing debrief until tomorrow",
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert abandon_env["command"] == "interaction abandon"
+        assert abandon_env["data"]["disposition"] == "ABANDONED"
+        assert abandon_env["data"]["reason"] == "Pausing debrief until tomorrow"
+        assert abandon_env["data"]["deferred_at"] is None
+        assert abandon_env["data"]["abandoned_at"] is not None
+
+        # Hidden from default status, visible with --include-abandoned.
+        rc, hidden_status, err = _run_learningctl(
+            ["status"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert hidden_status["data"]["interactions"] == []
+
+        rc, shown_status, err = _run_learningctl(
+            ["status", "--include-abandoned"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert [i["attempt_id"] for i in shown_status["data"]["interactions"]] == [attempt_id]
+        assert shown_status["data"]["interactions"][0]["disposition"] == "ABANDONED"
+
+        rc, reopen_env, err = _run_learningctl(
+            ["interaction", "reopen", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert reopen_env["command"] == "interaction reopen"
+        assert reopen_env["data"]["disposition"] == "OPEN"
+        assert reopen_env["data"]["sub_phase"] == "awaiting_debrief"
+        assert reopen_env["data"]["abandoned_at"] is None
+        assert reopen_env["data"]["deferred_at"] is None
+
+        obs_batch = {
+            "observations": [
+                {
+                    "objective_id": consolidated_obj_id,
+                    "kind": "PRACTICED",
+                    "note": "Explained UDS boundary during debrief",
+                }
+            ]
+        }
+        rc, cons_env, err = _run_learningctl(
+            [
+                "interaction",
+                "consolidate",
+                "--attempt-id",
+                attempt_id,
+                "--observations",
+                "-",
+            ],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+            stdin_text=json.dumps(obs_batch),
+        )
+        assert rc == 0 and err == ""
+        assert cons_env["command"] == "interaction consolidate"
+        assert cons_env["data"]["attempt_id"] == attempt_id
+        assert cons_env["data"]["assessment_id"] == assessment_id
+        assert cons_env["data"]["status"] == "CONSOLIDATED"
+        assert cons_env["data"]["consolidated_at"] is not None
+
+        # Idempotent retry returns exit 0 and ALREADY_CONSOLIDATED.
+        rc, retry_env, err = _run_learningctl(
+            ["interaction", "consolidate", "--attempt-id", attempt_id],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert retry_env["command"] == "interaction consolidate"
+        assert retry_env["data"]["status"] == "ALREADY_CONSOLIDATED"
+        assert retry_env["data"]["consolidated_at"] == cons_env["data"]["consolidated_at"]
+
+        # Mastery contains consolidated objective and excludes standalone observed-only objective.
+        rc, mastery_env, err = _run_learningctl(
+            ["mastery"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert mastery_env["command"] == "mastery"
+        assert mastery_env["data"]["scope"] == "workspace"
+        mastery_obj_ids = [row["objective_id"] for row in mastery_env["data"]["objectives"]]
+        assert mastery_obj_ids == [consolidated_obj_id]
+        assert observed_only_obj_id not in mastery_obj_ids
+        mastery_row = mastery_env["data"]["objectives"][0]
+        assert mastery_row["consolidated_attempt_count"] == 1
+        assert mastery_row["latest_attainment"] == "NO_EVIDENCE"
+        assert mastery_row["latest_consolidated_at"] == cons_env["data"]["consolidated_at"]
+        assert (
+            mastery_row["evidence_history"][0]["evaluation_id"]
+            == submit_env["data"]["evaluation_id"]
+        )
+
+        # Export includes attempt and evaluation with zero rubric key.
+        rc, export_env, err = _run_learningctl(
+            ["export", "--attempt-id", attempt_id, "--include-evaluation"],
+            cwd=ws_dir,
+            socket_path=daemon.socket_path,
+        )
+        assert rc == 0 and err == ""
+        assert export_env["command"] == "export"
+        _assert_no_rubric_anywhere(export_env["data"])
+        assert export_env["data"]["attempt"]["attempt_id"] == attempt_id
+        assert export_env["data"]["attempt"]["status"] == "CLOSED_EARLY"
+        assert export_env["data"]["evaluation"]["attempt_id"] == attempt_id
+
+        # Read-only SQLite URI verification of durable persistence.
+        ro_conn = sqlite3.connect(f"{daemon.db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            obs_rows = ro_conn.execute(
+                "SELECT objective_id, kind, note FROM observations ORDER BY objective_id"
+            ).fetchall()
+            cons_count = ro_conn.execute(
+                "SELECT COUNT(*) FROM consolidated_interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()[0]
+            ev_count = ro_conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM consolidated_objective_evidence coe
+                JOIN consolidated_interactions ci
+                  ON ci.consolidation_id = coe.consolidation_id
+                WHERE ci.attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()[0]
+            disp_row = ro_conn.execute(
+                "SELECT disposition FROM interactions WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        finally:
+            ro_conn.close()
+        assert len(obs_rows) == 2
+        assert (
+            consolidated_obj_id,
+            "PRACTICED",
+            "Explained UDS boundary during debrief",
+        ) in obs_rows
+        assert (
+            observed_only_obj_id,
+            "EXPLORED",
+            "Standalone tutoring dialogue note",
+        ) in obs_rows
+        assert cons_count == 1
+        assert ev_count >= 1
+        assert disp_row == ("CONSOLIDATED",)
+
+        stop_rc, _stdout, stop_stderr = daemon.stop()
+        assert stop_rc == 0
+        assert stop_stderr == ""
+        assert not daemon.socket_path.exists()

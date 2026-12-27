@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from live_quiz.ipc.errors import IpcDomainError
 from live_quiz.ipc.protocol import (
@@ -28,7 +29,13 @@ def send_request(
 ) -> dict[str, Any]:
     """Send a single IPC request over AF_UNIX and return the response data dictionary."""
     request = IpcRequest(method=method, params=params if params is not None else {})
-    payload = request.model_dump_json().encode("utf-8")
+    try:
+        payload = request.model_dump_json().encode("utf-8")
+    except (PydanticSerializationError, ValueError) as exc:
+        raise IpcDomainError(
+            "VALIDATION_ERROR",
+            f"Failed to serialize IPC request: {exc}",
+        ) from exc
 
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

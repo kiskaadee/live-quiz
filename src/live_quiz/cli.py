@@ -9,7 +9,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 from pydantic import ValidationError
 
@@ -46,6 +46,129 @@ def _default_socket_path() -> Path:
     return Path.home() / ".local" / "state" / "live-quiz" / "lmsd.sock"
 
 
+def _format_interaction_summary(data: dict[str, Any]) -> str:
+    """Format an InteractionSummary-shaped payload for plain-text output."""
+    lines = [
+        f"attempt_id: {data.get('attempt_id')}",
+        f"assessment_id: {data.get('assessment_id')}",
+        f"disposition: {data.get('disposition')}",
+    ]
+    sub_phase = data.get("sub_phase")
+    if sub_phase is not None:
+        lines.append(f"sub_phase: {sub_phase}")
+    deferred_at = data.get("deferred_at")
+    if deferred_at is not None:
+        lines.append(f"deferred_at: {deferred_at}")
+    abandoned_at = data.get("abandoned_at")
+    if abandoned_at is not None:
+        lines.append(f"abandoned_at: {abandoned_at}")
+    reason = data.get("reason")
+    if reason is not None:
+        lines.append(f"reason: {reason}")
+    return "\n".join(lines)
+
+
+def _format_interaction_show(data: dict[str, Any]) -> str:
+    """Format an InteractionDetail payload for plain-text output."""
+    interaction_raw: Any = data.get("interaction")
+    interaction = (
+        cast(dict[str, Any], interaction_raw) if isinstance(interaction_raw, dict) else {}
+    )
+    lines = [_format_interaction_summary(interaction)]
+    checkpoint_raw: Any = data.get("checkpoint")
+    if isinstance(checkpoint_raw, dict):
+        checkpoint = cast(dict[str, Any], checkpoint_raw)
+        lines.append(f"checkpoint_stage: {checkpoint.get('stage')}")
+        lines.append(f"checkpoint_summary: {checkpoint.get('summary')}")
+        probes_raw: Any = checkpoint.get("open_probes")
+        if isinstance(probes_raw, list) and probes_raw:
+            probes = cast(list[Any], probes_raw)
+            lines.append("open_probes: " + "; ".join(str(p) for p in probes))
+    else:
+        lines.append("checkpoint: none")
+    evaluation_raw: Any = data.get("evaluation")
+    lines.append("evaluation: present" if isinstance(evaluation_raw, dict) else "evaluation: none")
+    return "\n".join(lines)
+
+
+def _format_interaction_checkpoint(data: dict[str, Any]) -> str:
+    """Format a DebriefCheckpoint payload for plain-text output."""
+    lines = [
+        f"attempt_id: {data.get('attempt_id')}",
+        f"stage: {data.get('stage')}",
+        f"summary: {data.get('summary')}",
+        f"updated_at: {data.get('updated_at')}",
+    ]
+    probes_raw: Any = data.get("open_probes")
+    if isinstance(probes_raw, list) and probes_raw:
+        probes = cast(list[Any], probes_raw)
+        lines.append("open_probes: " + "; ".join(str(p) for p in probes))
+    return "\n".join(lines)
+
+
+def _format_interaction_consolidate(data: dict[str, Any]) -> str:
+    """Format a ConsolidationResult payload for plain-text output."""
+    return "\n".join(
+        [
+            f"attempt_id: {data.get('attempt_id')}",
+            f"assessment_id: {data.get('assessment_id')}",
+            f"status: {data.get('status')}",
+            f"consolidated_at: {data.get('consolidated_at')}",
+        ]
+    )
+
+
+def _format_mastery(data: dict[str, Any]) -> str:
+    """Format a mastery query payload for plain-text output."""
+    scope = data.get("scope")
+    workspace_id = data.get("workspace_id")
+    header = f"scope: {scope}" + (f" ({workspace_id})" if workspace_id is not None else "")
+    objectives_raw: Any = data.get("objectives")
+    if not isinstance(objectives_raw, list) or not objectives_raw:
+        return f"{header}\nNo consolidated mastery records."
+    lines = [header]
+    for item_raw in cast(list[Any], objectives_raw):
+        if not isinstance(item_raw, dict):
+            continue
+        item = cast(dict[str, Any], item_raw)
+        lines.append(
+            f"- {item.get('objective_id')}: {item.get('objective_title')} "
+            f"[latest={item.get('latest_attainment')}, "
+            f"attempts={item.get('consolidated_attempt_count')}]"
+        )
+    return "\n".join(lines)
+
+
+def _format_export(data: dict[str, Any]) -> str:
+    """Format a rubric-free attempt export payload for plain-text output."""
+    attempt_raw: Any = data.get("attempt")
+    attempt = cast(dict[str, Any], attempt_raw) if isinstance(attempt_raw, dict) else {}
+    responses_raw: Any = attempt.get("responses")
+    response_count = len(cast(list[Any], responses_raw)) if isinstance(responses_raw, list) else 0
+    evaluation_present = isinstance(data.get("evaluation"), dict)
+    return "\n".join(
+        [
+            f"attempt_id: {attempt.get('attempt_id')}",
+            f"assessment_id: {attempt.get('assessment_id')}",
+            f"status: {attempt.get('status')}",
+            f"responses: {response_count}",
+            f"evaluation: {'included' if evaluation_present else 'omitted'}",
+        ]
+    )
+
+
+_PLAIN_FORMATTERS: dict[str, Callable[[dict[str, Any]], str]] = {
+    "interaction show": _format_interaction_show,
+    "interaction defer": _format_interaction_summary,
+    "interaction checkpoint": _format_interaction_checkpoint,
+    "interaction abandon": _format_interaction_summary,
+    "interaction reopen": _format_interaction_summary,
+    "interaction consolidate": _format_interaction_consolidate,
+    "mastery": _format_mastery,
+    "export": _format_export,
+}
+
+
 def _emit_success(command: str, data: dict[str, Any], *, as_json: bool) -> int:
     """Write a success result to stdout and return exit code 0."""
     if as_json:
@@ -57,7 +180,8 @@ def _emit_success(command: str, data: dict[str, Any], *, as_json: bool) -> int:
         )
         print(envelope.model_dump_json())
     else:
-        print(json.dumps(data, indent=2))
+        formatter = _PLAIN_FORMATTERS.get(command)
+        print(formatter(data) if formatter is not None else json.dumps(data, indent=2))
     return 0
 
 
@@ -453,6 +577,115 @@ def _handle_evaluate_submit(args: argparse.Namespace, socket_path: Path) -> dict
     )
 
 
+def _handle_interaction_show(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Fetch the read-only debrief detail for an attempt's post-attempt interaction."""
+    return send_request(
+        socket_path,
+        "interaction.show",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_interaction_defer(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Mark an OPEN post-attempt interaction as deferred without changing disposition."""
+    return send_request(
+        socket_path,
+        "interaction.defer",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_interaction_checkpoint(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Persist a structured debrief checkpoint for an OPEN post-attempt interaction."""
+    return send_request(
+        socket_path,
+        "interaction.checkpoint",
+        {
+            "attempt_id": args.attempt_id,
+            "stage": args.stage,
+            "summary": args.summary,
+            "open_probes": list(args.open_probes),
+        },
+    )
+
+
+def _handle_interaction_abandon(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Transition an OPEN post-attempt interaction to reversible ABANDONED."""
+    return send_request(
+        socket_path,
+        "interaction.abandon",
+        {
+            "attempt_id": args.attempt_id,
+            "reason": args.reason,
+        },
+    )
+
+
+def _handle_interaction_reopen(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Explicitly reopen an ABANDONED post-attempt interaction back to OPEN."""
+    return send_request(
+        socket_path,
+        "interaction.reopen",
+        {"attempt_id": args.attempt_id},
+    )
+
+
+def _handle_interaction_consolidate(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Atomically consolidate an evaluated OPEN interaction and optional observations JSON."""
+    observations: dict[str, Any] | None = None
+    if args.observations is not None:
+        if args.observations == "-":
+            raw_observations = _load_json_stdin(label="observations")
+        else:
+            raw_observations = _load_json_file(Path(args.observations), label="observations")
+        if type(raw_observations) is not dict:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "Parameter 'observations' must be a JSON object",
+            )
+        observations = cast(dict[str, Any], raw_observations)
+
+    return send_request(
+        socket_path,
+        "interaction.consolidate",
+        {
+            "attempt_id": args.attempt_id,
+            "observations": observations,
+        },
+    )
+
+
+def _handle_mastery(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Query canonical mastery strictly from CONSOLIDATED records."""
+    if args.all:
+        scope = "all"
+        workspace_id: str | None = None
+    else:
+        scope = "workspace"
+        workspace_id = _require_workspace_id(Path.cwd())
+    return send_request(
+        socket_path,
+        "mastery.query",
+        {
+            "scope": scope,
+            "workspace_id": workspace_id,
+            "objective_id": args.objective_id,
+        },
+    )
+
+
+def _handle_export(args: argparse.Namespace, socket_path: Path) -> dict[str, Any]:
+    """Export a rubric-free terminal attempt bundle (with optional evaluation)."""
+    return send_request(
+        socket_path,
+        "export.attempt",
+        {
+            "attempt_id": args.attempt_id,
+            "include_evaluation": bool(args.include_evaluation),
+        },
+    )
+
+
 _Handler = Callable[[argparse.Namespace, Path], dict[str, Any]]
 
 
@@ -504,7 +737,7 @@ def _infer_command_name(argv: Sequence[str]) -> str:
     if not positionals:
         return "cli"
     first = positionals[0]
-    if first in {"init", "status", "validate", "observe"}:
+    if first in {"init", "status", "validate", "observe", "mastery", "export"}:
         return first
     if (
         first == "catalog"
@@ -530,7 +763,14 @@ def _infer_command_name(argv: Sequence[str]) -> str:
         and positionals[1] in {"fetch", "submit"}
     ):
         return f"evaluate {positionals[1]}"
-    if first in {"catalog", "assessment", "session", "evaluate"}:
+    if (
+        first == "interaction"
+        and len(positionals) >= 2
+        and positionals[1]
+        in {"show", "defer", "checkpoint", "abandon", "reopen", "consolidate"}
+    ):
+        return f"interaction {positionals[1]}"
+    if first in {"catalog", "assessment", "session", "evaluate", "interaction"}:
         return first
     return "cli"
 
@@ -838,6 +1078,175 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_submit_parser.set_defaults(
         command_name="evaluate submit",
         handler=_handle_evaluate_submit,
+    )
+
+    interaction_parser = subparsers.add_parser(
+        "interaction",
+        parents=[common],
+        help="Manage post-attempt interaction lifecycle and debrief.",
+    )
+    interaction_sub = interaction_parser.add_subparsers(
+        dest="interaction_command",
+        required=True,
+        parser_class=_JsonAwareArgumentParser,
+    )
+
+    interaction_show_parser = interaction_sub.add_parser(
+        "show",
+        parents=[common],
+        help="Show read-only debrief detail for an attempt interaction.",
+    )
+    interaction_show_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_show_parser.set_defaults(
+        command_name="interaction show",
+        handler=_handle_interaction_show,
+    )
+
+    interaction_defer_parser = interaction_sub.add_parser(
+        "defer",
+        parents=[common],
+        help="Defer an OPEN interaction without changing disposition.",
+    )
+    interaction_defer_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_defer_parser.set_defaults(
+        command_name="interaction defer",
+        handler=_handle_interaction_defer,
+    )
+
+    interaction_checkpoint_parser = interaction_sub.add_parser(
+        "checkpoint",
+        parents=[common],
+        help="Persist a structured debrief checkpoint for an OPEN interaction.",
+    )
+    interaction_checkpoint_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_checkpoint_parser.add_argument(
+        "--stage",
+        required=True,
+        choices=("OVERVIEW", "REFLECTION", "CONSOLIDATION"),
+        help="Debrief checkpoint stage.",
+    )
+    interaction_checkpoint_parser.add_argument(
+        "--summary",
+        required=True,
+        help="Structured debrief summary.",
+    )
+    interaction_checkpoint_parser.add_argument(
+        "--open-probe",
+        dest="open_probes",
+        action="append",
+        default=[],
+        help="Open debrief probe text (repeatable).",
+    )
+    interaction_checkpoint_parser.set_defaults(
+        command_name="interaction checkpoint",
+        handler=_handle_interaction_checkpoint,
+    )
+
+    interaction_abandon_parser = interaction_sub.add_parser(
+        "abandon",
+        parents=[common],
+        help="Transition an OPEN interaction to reversible ABANDONED.",
+    )
+    interaction_abandon_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_abandon_parser.add_argument(
+        "--reason",
+        default=None,
+        help="Optional reason for abandoning the interaction.",
+    )
+    interaction_abandon_parser.set_defaults(
+        command_name="interaction abandon",
+        handler=_handle_interaction_abandon,
+    )
+
+    interaction_reopen_parser = interaction_sub.add_parser(
+        "reopen",
+        parents=[common],
+        help="Reopen an ABANDONED interaction back to OPEN.",
+    )
+    interaction_reopen_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_reopen_parser.set_defaults(
+        command_name="interaction reopen",
+        handler=_handle_interaction_reopen,
+    )
+
+    interaction_consolidate_parser = interaction_sub.add_parser(
+        "consolidate",
+        parents=[common],
+        help="Atomically consolidate an evaluated OPEN interaction.",
+    )
+    interaction_consolidate_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    interaction_consolidate_parser.add_argument(
+        "--observations",
+        default=None,
+        help="Optional path to observations JSON file, or '-' to read from stdin.",
+    )
+    interaction_consolidate_parser.set_defaults(
+        command_name="interaction consolidate",
+        handler=_handle_interaction_consolidate,
+    )
+
+    mastery_parser = subparsers.add_parser(
+        "mastery",
+        parents=[common],
+        help="Query canonical mastery from CONSOLIDATED records.",
+    )
+    mastery_parser.add_argument(
+        "--objective-id",
+        default=None,
+        help="Optional target learning objective ID.",
+    )
+    mastery_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Query mastery across all workspaces (works outside a workspace).",
+    )
+    mastery_parser.set_defaults(
+        command_name="mastery",
+        handler=_handle_mastery,
+    )
+
+    export_parser = subparsers.add_parser(
+        "export",
+        parents=[common],
+        help="Export a read-only, rubric-free terminal attempt bundle.",
+    )
+    export_parser.add_argument(
+        "--attempt-id",
+        required=True,
+        help="Target attempt ID.",
+    )
+    export_parser.add_argument(
+        "--include-evaluation",
+        action="store_true",
+        help="Include persisted evaluation in the export bundle.",
+    )
+    export_parser.set_defaults(
+        command_name="export",
+        handler=_handle_export,
     )
 
     return parser
