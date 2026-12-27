@@ -1405,7 +1405,7 @@ def _assert_no_rubric_keys_recursive(value: Any, *, path: str = "$") -> None:
             _assert_no_rubric_keys_recursive(item, path=f"{path}[{idx}]")
 
 
-def test_set_http_port_updates_launch_url_ipv4_and_ipv6(
+def test_set_http_port_updates_launch_url_ipv4(
     db_conn: sqlite3.Connection,
     clocks: _FakeClocks,
     world: dict[str, str],
@@ -1425,12 +1425,30 @@ def test_set_http_port_updates_launch_url_ipv4_and_ipv6(
     assert parsed_resume.hostname == "127.0.0.1"
     assert parsed_resume.port == 42345
 
-    svc_v4.close_early(started["attempt_id"])
 
+def test_set_http_port_updates_launch_url_ipv6(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+) -> None:
     svc_v6 = _make_session_service(db_conn, clocks=clocks, http_host="::1", http_port=0)
     svc_v6.set_http_port(43456)
     started_v6 = svc_v6.start(world["untimed_asmt"], world["ws_beta"])
     assert started_v6["launch_url"].startswith("http://[::1]:43456/session/bootstrap?token=")
+
+
+@pytest.mark.parametrize("valid_port", [0, 1, 65535])
+def test_set_http_port_accepts_inclusive_valid_boundaries(
+    db_conn: sqlite3.Connection,
+    clocks: _FakeClocks,
+    world: dict[str, str],
+    valid_port: int,
+) -> None:
+    svc = _make_session_service(db_conn, clocks=clocks, http_host="127.0.0.1", http_port=8765)
+    svc.set_http_port(valid_port)
+    started = svc.start(world["timed_asmt"], world["ws_alpha"])
+    parsed = urlparse(str(started["launch_url"]))
+    assert parsed.port == valid_port
 
 
 @pytest.mark.parametrize("bad_port", [-1, -100, 65536, 99999])

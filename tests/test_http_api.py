@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, Self, cast
 from urllib.parse import parse_qs, urlparse
@@ -55,8 +55,9 @@ class _SyncAsgiClient:
         method: str,
         path: str,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
         json: Any = None,
+        content: bytes | str | None = None,
         follow_redirects: bool = False,
     ) -> httpx.Response:
         async def _send() -> httpx.Response:
@@ -71,6 +72,7 @@ class _SyncAsgiClient:
                     path,
                     headers=headers,
                     json=json,
+                    content=content,
                     follow_redirects=follow_redirects,
                 )
                 for cookie in async_client.cookies.jar:
@@ -83,7 +85,7 @@ class _SyncAsgiClient:
         self,
         path: str,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
         follow_redirects: bool = False,
     ) -> httpx.Response:
         return self.request("GET", path, headers=headers, follow_redirects=follow_redirects)
@@ -92,19 +94,21 @@ class _SyncAsgiClient:
         self,
         path: str,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
         json: Any = None,
+        content: bytes | str | None = None,
     ) -> httpx.Response:
-        return self.request("PUT", path, headers=headers, json=json)
+        return self.request("PUT", path, headers=headers, json=json, content=content)
 
     def post(
         self,
         path: str,
         *,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | list[tuple[str, str]] | None = None,
         json: Any = None,
+        content: bytes | str | None = None,
     ) -> httpx.Response:
-        return self.request("POST", path, headers=headers, json=json)
+        return self.request("POST", path, headers=headers, json=json, content=content)
 
 
 class _FakeClocks:
@@ -411,12 +415,99 @@ class TestHostAndOriginAllowlist:
             "evil.com:8765",
             "127.0.0.1:9999",
             "localhost:8765",
+            "",
+            "127.0.0.1",
+            "127.0.0.1:8765.",
         ],
     )
     def test_forged_host_header_rejected(self, client: _SyncAsgiClient, forged_host: str) -> None:
         resp = client.get("/", headers={"host": forged_host})
         assert resp.status_code == 403
         _assert_csp_headers(resp.headers)
+
+    def test_missing_and_duplicate_host_or_origin_headers_rejected(
+        self,
+        client: _SyncAsgiClient,
+    ) -> None:
+        dup_host = client.get(
+            "/",
+            headers=[("host", "127.0.0.1:8765"), ("host", "127.0.0.1:8765")],
+        )
+        assert dup_host.status_code == 403
+        _assert_csp_headers(dup_host.headers)
+
+        dup_origin = client.get(
+            "/",
+            headers=[
+                ("host", "127.0.0.1:8765"),
+                ("origin", "http://127.0.0.1:8765"),
+                ("origin", "http://evil.com"),
+            ],
+        )
+        assert dup_origin.status_code == 403
+        _assert_csp_headers(dup_origin.headers)
+
+    @pytest.mark.parametrize(
+        ("port", "raw_headers"),
+        [
+            (8765, []),
+            (0, [(b"host", b"127.0.0.1:876\xb2")]),
+            (8765, [(b"host", b"127.0.0.1:876\xb2")]),
+        ],
+    )
+    def test_missing_and_unicode_digit_host_rejected_at_asgi_scope(
+        self,
+        session_service: SessionService,
+        static_dir: Path,
+        port: int,
+        raw_headers: list[tuple[bytes, bytes]],
+    ) -> None:
+        app = create_app(session_service, host="127.0.0.1", port=port, static_dir=static_dir)
+        messages: list[MutableMapping[str, Any]] = []
+
+        async def _call() -> None:
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/",
+                "raw_path": b"/",
+                "query_string": b"",
+                "headers": raw_headers,
+            }
+
+            async def _receive() -> dict[str, Any]:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(message: MutableMapping[str, Any]) -> None:
+                messages.append(message)
+
+            await app(scope, _receive, _send)
+
+        asyncio.run(_call())
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        assert start["status"] == 403
+
+    def test_cross_site_sec_fetch_site_rejected_on_put(
+        self,
+        client: _SyncAsgiClient,
+        session_service: SessionService,
+        world: dict[str, str],
+    ) -> None:
+        _bootstrap_client(
+            client,
+            session_service,
+            assessment_id=world["untimed_assessment_id"],
+            workspace_id=world["workspace_id"],
+        )
+        resp = client.put(
+            "/api/session/responses/q1",
+            json={"payload": "draft", "status": "DRAFT"},
+            headers={"sec-fetch-site": "cross-site"},
+        )
+        assert resp.status_code == 403
 
     @pytest.mark.parametrize(
         "bad_origin",
@@ -507,6 +598,12 @@ class TestHostAndOriginAllowlist:
 
             wrong_host = test_client.get("/", headers={"host": "127.0.0.1:8766"})
             assert wrong_host.status_code == 403
+
+            wrong_ipv6_origin = test_client.get("/", headers={"origin": "http://[::1]:9999"})
+            assert wrong_ipv6_origin.status_code == 403
+
+            wrong_ipv4_origin = test_client.get("/", headers={"origin": "http://127.0.0.1:8766"})
+            assert wrong_ipv4_origin.status_code == 403
 
 
 class TestBootstrapTokenRedemption:
@@ -678,7 +775,51 @@ class TestCookieAuthAndInvalidation:
         session_service.pause(started["attempt_id"])
         assert client.get("/api/session").status_code == 403
 
+    def test_unauthenticated_put_with_malformed_json_returns_403(
+        self,
+        client: _SyncAsgiClient,
+    ) -> None:
+        resp = client.put(
+            "/api/session/responses/q1",
+            content=b"{not-valid-json",
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 403
+        _assert_sensitive_headers(resp.headers)
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("GET", "/api/session", None),
+            ("PUT", "/api/session/responses/q1", {"payload": "draft", "status": "DRAFT"}),
+            ("POST", "/api/session/submit", None),
+        ],
+    )
     def test_lazy_timeout_invalidates_cookie_and_rejects_requests(
+        self,
+        client: _SyncAsgiClient,
+        session_service: SessionService,
+        clocks: _FakeClocks,
+        world: dict[str, str],
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+    ) -> None:
+        _bootstrap_client(
+            client,
+            session_service,
+            assessment_id=world["timed_assessment_id"],
+            workspace_id=world["workspace_id"],
+        )
+        clocks.mono_ns += 60 * _NS_PER_SECOND
+
+        timed_out_resp = client.request(method, path, json=body)
+        assert timed_out_resp.status_code == 409
+
+        subsequent_resp = client.get("/api/session")
+        assert subsequent_resp.status_code == 403
+
+    def test_exact_deadline_boundary_before_and_at_limit(
         self,
         client: _SyncAsgiClient,
         session_service: SessionService,
@@ -691,13 +832,17 @@ class TestCookieAuthAndInvalidation:
             assessment_id=world["timed_assessment_id"],
             workspace_id=world["workspace_id"],
         )
-        clocks.mono_ns += 61 * _NS_PER_SECOND
+        clocks.mono_ns += 60 * _NS_PER_SECOND - 1
+        still_active = client.get("/api/session")
+        assert still_active.status_code == 200
+        assert still_active.json()["remaining_ns"] == 1
 
-        timed_out_resp = client.get("/api/session")
-        assert timed_out_resp.status_code in {403, 409}
+        clocks.mono_ns += 1
+        timed_out = client.get("/api/session")
+        assert timed_out.status_code == 409
 
-        subsequent_resp = client.get("/api/session")
-        assert subsequent_resp.status_code == 403
+        after_revocation = client.get("/api/session")
+        assert after_revocation.status_code == 403
 
 
 class TestPublicSessionRoutes:
@@ -750,12 +895,38 @@ class TestPublicSessionRoutes:
         )
         assert missing.status_code == 404
 
-        # Invalid payload shape -> 400 or 422
+        # Invalid payload shape -> 422
         bad_shape = client.put(
             "/api/session/responses/q1",
             json={"payload": 123, "status": "DRAFT"},
         )
-        assert bad_shape.status_code in {400, 422}
+        assert bad_shape.status_code == 422
+        assert "error" in bad_shape.json()
+
+        # Undeclared extra field -> 422 (extra="forbid")
+        extra_field = client.put(
+            "/api/session/responses/q1",
+            json={"payload": "ok", "status": "DRAFT", "unexpected": True},
+        )
+        assert extra_field.status_code == 422
+        assert "error" in extra_field.json()
+
+        # Malformed JSON on authenticated PUT -> 400 VALIDATION_ERROR
+        malformed_json = client.put(
+            "/api/session/responses/q1",
+            content=b"{not-json",
+            headers={"content-type": "application/json"},
+        )
+        assert malformed_json.status_code == 400
+        assert malformed_json.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # Oversized body (> 2 MiB) -> 413
+        oversized = client.put(
+            "/api/session/responses/q1",
+            content=b"a" * (2 * 1024 * 1024 + 1),
+            headers={"content-type": "application/json"},
+        )
+        assert oversized.status_code == 413
 
         # Valid draft save
         draft = client.put(
@@ -773,12 +944,40 @@ class TestPublicSessionRoutes:
         assert submitted.status_code == 200
         assert submitted.json()["response_status"] == "SUBMITTED"
 
+        # Update SUBMITTED -> SUBMITTED succeeds
+        updated = client.put(
+            "/api/session/responses/q1",
+            json={"payload": "revised final answer", "status": "SUBMITTED"},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["response_status"] == "SUBMITTED"
+
         # Downgrade SUBMITTED -> DRAFT rejected with 409
         downgrade = client.put(
             "/api/session/responses/q1",
             json={"payload": "oops", "status": "DRAFT"},
         )
         assert downgrade.status_code == 409
+
+    def test_rubric_secrets_absent_across_bootstrap_errors_and_static_assets(
+        self,
+        client: _SyncAsgiClient,
+        session_service: SessionService,
+        world: dict[str, str],
+    ) -> None:
+        started = session_service.start(world["timed_assessment_id"], world["workspace_id"])
+        token = _extract_token(started["launch_url"])
+        responses = [
+            client.get(f"/session/bootstrap?token={token}", follow_redirects=False),
+            client.get("/session/bootstrap?token=invalid", follow_redirects=False),
+            client.get("/api/session"),
+            client.get("/api/nonexistent"),
+            client.get("/"),
+            client.get("/assets/app.js"),
+        ]
+        for resp in responses:
+            assert "SECRET_EXPECTED_ANSWER_Q1" not in resp.text
+            assert "SECRET_EXPECTED_ANSWER_Q2" not in resp.text
 
     def test_submit_requires_all_questions_submitted_and_invalidates_cookie(
         self,
@@ -854,6 +1053,9 @@ class TestStaticSpaServing:
             "/../secret.txt",
             "/assets/../../secret.txt",
             "/%2e%2e/secret.txt",
+            "/..\\secret.txt",
+            "/assets/app.js%00.png",
+            "/%2e%2e%2fsecret.txt",
         ],
     )
     def test_path_traversal_never_escapes_static_dir(
@@ -865,7 +1067,19 @@ class TestStaticSpaServing:
         assert resp.status_code in {403, 404}
         assert "TOP_SECRET" not in resp.text
 
-    def test_missing_static_index_returns_404_or_503_without_traceback(
+    def test_symlink_traversal_never_escapes_static_dir(
+        self,
+        client: _SyncAsgiClient,
+        static_dir: Path,
+        tmp_path: Path,
+    ) -> None:
+        link_path = static_dir / "leak.txt"
+        link_path.symlink_to(tmp_path / "secret.txt")
+        resp = client.get("/leak.txt")
+        assert resp.status_code == 403
+        assert "TOP_SECRET" not in resp.text
+
+    def test_missing_static_index_returns_503_without_traceback(
         self,
         session_service: SessionService,
         tmp_path: Path,
@@ -875,6 +1089,6 @@ class TestStaticSpaServing:
         app = create_app(session_service, host="127.0.0.1", port=8767, static_dir=empty_dir)
         with _SyncAsgiClient(app, base_url="http://127.0.0.1:8767") as test_client:
             resp = test_client.get("/")
-            assert resp.status_code in {404, 503}
+            assert resp.status_code == 503
             assert "Traceback" not in resp.text
             _assert_csp_headers(resp.headers)

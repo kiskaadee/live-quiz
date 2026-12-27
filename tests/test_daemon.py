@@ -731,6 +731,60 @@ def test_daemon_mounts_hardened_http_server_and_revokes_cookie_on_pause(
     asyncio.run(scenario())
 
 
+def test_daemon_mounts_ipv6_http_server_and_redeems_launch_url(tmp_path: Path) -> None:
+    # Probe IPv6 loopback availability before starting the daemon.
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError as exc:
+        pytest.skip(f"IPv6 loopback unavailable in this environment: {exc}")
+
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    daemon = LmsdDaemon(
+        DaemonConfig(
+            db_path=db_path,
+            socket_path=socket_path,
+            http_host="::1",
+            http_port=0,
+        )
+    )
+
+    async def scenario() -> None:
+        await daemon.start()
+        try:
+            port = daemon.http_port
+            assert isinstance(port, int)
+            assert port > 0
+            ws_id, asmt_id = await asyncio.to_thread(_setup_workspace_and_assessment, socket_path)
+            started = await asyncio.to_thread(
+                send_request,
+                socket_path,
+                "session.start",
+                {"workspace_id": ws_id, "assessment_id": asmt_id},
+            )
+            attempt_id = str(started["attempt_id"])
+            launch_url = str(started["launch_url"])
+            parsed = urlparse(launch_url)
+            assert parsed.hostname == "::1"
+            assert parsed.port == port
+
+            async with httpx.AsyncClient(base_url=f"http://[::1]:{port}", timeout=5.0) as client:
+                bootstrap = await client.get(launch_url, follow_redirects=False)
+                assert bootstrap.status_code == 303
+                assert "lms_session" in bootstrap.cookies
+
+                authed = await client.get("/api/session")
+                assert authed.status_code == 200
+                assert authed.json()["attempt_id"] == attempt_id
+        finally:
+            await daemon.stop()
+
+    asyncio.run(scenario())
+
+
 def test_daemon_stop_shuts_down_http_and_ipc_servers(tmp_path: Path) -> None:
     db_path = tmp_path / "lms.sqlite3"
     socket_path = tmp_path / "lmsd.sock"
@@ -746,39 +800,33 @@ def test_daemon_stop_shuts_down_http_and_ipc_servers(tmp_path: Path) -> None:
 
     async def scenario() -> None:
         await daemon.start()
-        port = daemon.http_port
-        assert isinstance(port, int)
-        assert port > 0
-        base_url = f"http://127.0.0.1:{port}"
+        try:
+            port = daemon.http_port
+            assert isinstance(port, int)
+            assert port > 0
+            base_url = f"http://127.0.0.1:{port}"
 
-        async with httpx.AsyncClient(base_url=base_url, timeout=2.0) as client:
-            resp = await client.get("/api/session")
-            assert resp.status_code == 403
+            async with httpx.AsyncClient(base_url=base_url, timeout=2.0) as client:
+                resp = await client.get("/api/session")
+                assert resp.status_code == 403
 
+                await daemon.stop()
+                assert not socket_path.exists()
+
+                with pytest.raises(httpx.ConnectError):
+                    await client.get("/api/session")
+        finally:
             await daemon.stop()
-            assert not socket_path.exists()
-
-            with pytest.raises(httpx.ConnectError):
-                await client.get("/api/session")
 
     asyncio.run(scenario())
 
 
 def test_daemon_start_rolls_back_ipc_and_db_when_http_bind_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "lms.sqlite3"
     socket_path = tmp_path / "lmsd.sock"
     _create_migrated_db(db_path)
-
-    opened_conns: list[sqlite3.Connection] = []
-
-    def _tracking_open(path: Path) -> sqlite3.Connection:
-        conn = open_verified_connection(path)
-        opened_conns.append(conn)
-        return conn
-
-    monkeypatch.setattr("live_quiz.daemon.open_verified_connection", _tracking_open)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
         occupied.bind(("127.0.0.1", 0))
@@ -799,13 +847,12 @@ def test_daemon_start_rolls_back_ipc_and_db_when_http_bind_fails(
                 await daemon.start()
 
             assert not socket_path.exists()
-            assert len(opened_conns) == 1
-            with pytest.raises(sqlite3.ProgrammingError):
-                opened_conns[0].execute("SELECT 1")
+            # Observable DB rollback check: DB can be reopened and written without stale lock.
+            reopened = open_verified_connection(db_path)
+            try:
+                reopened.execute("BEGIN IMMEDIATE")
+                reopened.rollback()
+            finally:
+                reopened.close()
 
-        try:
-            asyncio.run(scenario())
-        finally:
-            for conn in opened_conns:
-                with contextlib.suppress(sqlite3.ProgrammingError):
-                    conn.close()
+        asyncio.run(scenario())

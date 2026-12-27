@@ -376,8 +376,11 @@ def test_browser_csp_zero_external_requests_and_xss_sanitization(tmp_path: Path)
                 # Quiz title rendered.
                 expect(page.get_by_role("heading", name=title)).to_be_visible()
 
-                # Wait briefly for async Mermaid rendering to settle.
-                page.wait_for_timeout(500)
+                # Wait deterministically for Mermaid SVG rendering (strict mode).
+                rich_containers = page.locator('[data-testid="rich-content"]')
+                expect(rich_containers.first).to_be_visible()
+                mermaid_svg = rich_containers.locator(".mermaid-diagram svg")
+                expect(mermaid_svg.first).to_be_visible()
 
                 # Zero external requests and zero CSP violation console errors (AC-SEC-06).
                 assert external_requests == [], f"External requests detected: {external_requests}"
@@ -387,8 +390,7 @@ def test_browser_csp_zero_external_requests_and_xss_sanitization(tmp_path: Path)
                 xss_value: Any = page.evaluate("() => window.__xss")
                 assert xss_value is None, f"XSS executed! window.__xss={xss_value!r}"
 
-                # <script> and onerror attributes must be absent inside rich-content containers.
-                rich_containers = page.locator('[data-testid="rich-content"]')
+                # <script> and active attributes must be absent inside rich-content containers.
                 assert rich_containers.count() >= 1
                 assert rich_containers.locator("script").count() == 0
                 assert rich_containers.locator("[onerror]").count() == 0
@@ -396,11 +398,12 @@ def test_browser_csp_zero_external_requests_and_xss_sanitization(tmp_path: Path)
                 # KaTeX display math rendered.
                 expect(rich_containers.locator(".katex").first).to_be_visible()
 
-                # Mermaid diagram rendered (strict mode) or sanitized fallback shown.
-                mermaid_svg = rich_containers.locator(".mermaid-diagram svg")
-                if mermaid_svg.count() > 0:
-                    expect(mermaid_svg.first).to_be_visible()
-                    assert rich_containers.locator(".mermaid-diagram script").count() == 0
+                # Mermaid diagram must be sanitized unconditionally.
+                mermaid_container = rich_containers.locator(".mermaid-diagram")
+                assert mermaid_container.locator("script").count() == 0
+                assert mermaid_container.locator("[onerror]").count() == 0
+                assert mermaid_container.locator("[onclick]").count() == 0
+                assert mermaid_container.locator('a[href^="javascript:"]').count() == 0
 
                 # CodeMirror editor rendered with preamble visible and zero Run/Execute buttons.
                 expect(page.locator(".cm-editor").first).to_be_visible()
@@ -680,7 +683,8 @@ def test_browser_visibility_change_resyncs_session(tmp_path: Path) -> None:
                 initial_count = len(session_get_requests)
                 assert initial_count >= 1
 
-                # Switch tab visibility to hidden and confirm zero background polling occurs.
+                # Switch tab visibility to hidden and confirm timer stops and zero polling occurs.
+                timer = page.locator('[data-testid="timer-indicator"]')
                 page.evaluate(
                     """() => {
                         Object.defineProperty(document, 'visibilityState', {
@@ -690,7 +694,12 @@ def test_browser_visibility_change_resyncs_session(tmp_path: Path) -> None:
                         document.dispatchEvent(new Event('visibilitychange'));
                     }"""
                 )
-                page.wait_for_timeout(1500)
+                timer_while_hidden = timer.inner_text()
+                page.wait_for_timeout(2200)
+                assert timer.inner_text() == timer_while_hidden, (
+                    f"Timer ticked while document was hidden: "
+                    f"before={timer_while_hidden!r}, after={timer.inner_text()!r}"
+                )
                 hidden_count = len(session_get_requests)
                 assert hidden_count == initial_count, (
                     f"Unexpected background /api/session polling while hidden: "
