@@ -75,10 +75,15 @@ function splitMermaidSegments(source: string): Array<
   return segments;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function makeUniquePrefix(source: string): string {
   let prefix = "";
   do {
-    prefix = `LQTOKEN${Math.random().toString(36).slice(2, 10)}`;
+    const suffix = Math.random().toString(36).slice(2).padEnd(8, "0").slice(0, 8);
+    prefix = `LQTOKEN${suffix}`;
   } while (source.includes(prefix));
   return prefix;
 }
@@ -87,8 +92,9 @@ function renderMarkdownWithMath(source: string): string {
   const mathTokens: Array<{ expr: string; displayMode: boolean }> = [];
   const protectedCode: string[] = [];
   const prefix = makeUniquePrefix(source);
-  const codePattern = new RegExp(`${prefix}CODE(\\d+)END`, "g");
-  const mathPattern = new RegExp(`${prefix}MATH(\\d+)END`, "g");
+  const escapedPrefix = escapeRegExp(prefix);
+  const codePattern = new RegExp(`${escapedPrefix}CODE(\\d+)END`, "g");
+  const mathPattern = new RegExp(`${escapedPrefix}MATH(\\d+)END`, "g");
 
   // Preserve fenced code blocks and inline code spans before extracting math delimiters.
   let working = source.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {

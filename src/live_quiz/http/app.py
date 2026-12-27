@@ -5,9 +5,10 @@ from __future__ import annotations
 import importlib.resources
 import json
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -255,6 +256,25 @@ def _domain_error_response(exc: IpcDomainError) -> JSONResponse:
     return _error_response(status_code, exc.code, exc.message)
 
 
+def _format_validation_errors(errors: Sequence[Any]) -> str:
+    parts: list[str] = []
+    for err in errors:
+        if isinstance(err, dict):
+            err_dict = cast(dict[str, Any], err)
+            raw_loc: Any = err_dict.get("loc", ())
+            if isinstance(raw_loc, (tuple, list)):
+                loc = ".".join(str(segment) for segment in cast(Sequence[Any], raw_loc))
+            else:
+                loc = str(raw_loc)
+            msg = str(err_dict.get("msg", "Invalid value"))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        else:
+            parts.append("Invalid value")
+    if not parts:
+        return "Invalid request"
+    return f"Invalid request: {'; '.join(parts)}"
+
+
 def _default_static_dir() -> Path:
     return Path(str(importlib.resources.files("live_quiz").joinpath("web/dist")))
 
@@ -300,7 +320,9 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_request: Request, exc: RequestValidationError) -> Response:
-        return _error_response(422, "VALIDATION_ERROR", f"Invalid request: {exc.errors()}")
+        # Why: 400 covers HTTP header, JSON syntax, and domain-layer validation errors,
+        # whereas 422 is reserved for Pydantic request-schema validation failures.
+        return _error_response(422, "VALIDATION_ERROR", _format_validation_errors(exc.errors()))
 
     def _require_session_attempt(request: Request) -> str | None:
         cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -350,26 +372,30 @@ def create_app(
         if attempt_id is None:
             return _unauthorized()
 
-        raw_content_length = request.headers.get("content-length")
-        if raw_content_length is not None:
-            try:
-                content_length = int(raw_content_length)
-            except ValueError:
+        content_length_values = request.headers.getlist("content-length")
+        if len(content_length_values) > 1:
+            return _error_response(400, "VALIDATION_ERROR", "Duplicate Content-Length header")
+        if len(content_length_values) == 1:
+            raw_cl = content_length_values[0].strip()
+            if not (raw_cl.isascii() and raw_cl.isdigit()):
                 return _error_response(400, "VALIDATION_ERROR", "Invalid Content-Length header")
-            if content_length > MAX_REQUEST_BODY_BYTES:
+            if int(raw_cl) > MAX_REQUEST_BODY_BYTES:
                 return _error_response(
                     413,
                     "PAYLOAD_TOO_LARGE",
                     f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
                 )
 
-        raw_body = await request.body()
-        if len(raw_body) > MAX_REQUEST_BODY_BYTES:
-            return _error_response(
-                413,
-                "PAYLOAD_TOO_LARGE",
-                f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            )
+        body_chunks = bytearray()
+        async for chunk in request.stream():
+            body_chunks.extend(chunk)
+            if len(body_chunks) > MAX_REQUEST_BODY_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
+                )
+        raw_body = bytes(body_chunks)
 
         try:
             parsed_json = json.loads(raw_body)
@@ -379,7 +405,9 @@ def create_app(
         try:
             body = ResponseUpdateBody.model_validate(parsed_json)
         except ValidationError as exc:
-            return _error_response(422, "VALIDATION_ERROR", f"Invalid request: {exc.errors()}")
+            # Why: 400 covers HTTP header, JSON syntax, and domain-layer validation errors,
+            # whereas 422 is reserved for Pydantic request-schema validation failures.
+            return _error_response(422, "VALIDATION_ERROR", _format_validation_errors(exc.errors()))
 
         try:
             if body.status == "DRAFT":

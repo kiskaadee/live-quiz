@@ -107,6 +107,7 @@ export function QuestionCard({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const autosaveTimerRef = useRef<number | null>(null);
+  const inFlightDraftRef = useRef(0);
   const statusRef = useRef<ResponseStatus>(initialStatus);
   statusRef.current = status;
   const sessionLockedRef = useRef(sessionLocked);
@@ -120,11 +121,12 @@ export function QuestionCard({
   };
 
   // Sync external status updates (e.g., after visibility resync), without
-  // clobbering an in-flight local draft awaiting debounced autosave.
+  // clobbering a local draft awaiting debounced or in-flight autosave.
   useEffect(() => {
     setStatus(initialStatus);
     if (
       autosaveTimerRef.current === null &&
+      inFlightDraftRef.current === 0 &&
       initialPayload !== null &&
       initialPayload !== undefined
     ) {
@@ -159,12 +161,15 @@ export function QuestionCard({
       if (statusRef.current === "SUBMITTED" || sessionLockedRef.current) {
         return;
       }
+      inFlightDraftRef.current += 1;
       setSaving(true);
       onSave(question.id, nextPayload, "DRAFT")
         .then(() => {
-          setStatus("DRAFT");
-          setErrorMessage(null);
-          setSaveMessage("Draft saved");
+          if (statusRef.current !== "SUBMITTED") {
+            setStatus("DRAFT");
+            setErrorMessage(null);
+            setSaveMessage("Draft saved");
+          }
         })
         .catch((err: unknown) => {
           setSaveMessage(null);
@@ -173,6 +178,7 @@ export function QuestionCard({
           );
         })
         .finally(() => {
+          inFlightDraftRef.current = Math.max(0, inFlightDraftRef.current - 1);
           setSaving(false);
         });
     }, AUTOSAVE_DEBOUNCE_MS);
