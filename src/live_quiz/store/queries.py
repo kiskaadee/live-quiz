@@ -612,6 +612,277 @@ def insert_interaction(
     )
 
 
+def get_interaction_by_attempt_id(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+) -> dict[str, Any] | None:
+    """Fetch a post-attempt interaction row by its unique attempt_id, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT interaction_id, attempt_id, disposition, deferred_at, created_at, updated_at
+        FROM interactions
+        WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "interaction_id": str(row[0]),
+        "attempt_id": str(row[1]),
+        "disposition": str(row[2]),
+        "deferred_at": str(row[3]) if row[3] is not None else None,
+        "created_at": str(row[4]),
+        "updated_at": str(row[5]),
+    }
+
+
+def update_interaction_deferred_at(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    deferred_at: str | None,
+    updated_at: str,
+) -> None:
+    """Update an interaction's deferred_at marker and updated_at timestamp."""
+    conn.execute(
+        """
+        UPDATE interactions
+        SET deferred_at = ?, updated_at = ?
+        WHERE attempt_id = ?
+        """,
+        (deferred_at, updated_at, attempt_id),
+    )
+
+
+def update_interaction_disposition(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    disposition: str,
+    deferred_at: str | None,
+    updated_at: str,
+) -> None:
+    """Update an interaction's disposition, deferred_at marker, and updated_at timestamp."""
+    conn.execute(
+        """
+        UPDATE interactions
+        SET disposition = ?, deferred_at = ?, updated_at = ?
+        WHERE attempt_id = ?
+        """,
+        (disposition, deferred_at, updated_at, attempt_id),
+    )
+
+
+# --- Debrief Checkpoints ---
+
+
+def get_debrief_checkpoint_by_attempt_id(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+) -> dict[str, Any] | None:
+    """Fetch a debrief checkpoint row by attempt_id, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT attempt_id, stage, summary, open_probes_json, updated_at
+        FROM debrief_checkpoints
+        WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "attempt_id": str(row[0]),
+        "stage": str(row[1]),
+        "summary": str(row[2]),
+        "open_probes_json": str(row[3]),
+        "updated_at": str(row[4]),
+    }
+
+
+def upsert_debrief_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    stage: str,
+    summary: str,
+    open_probes_json: str,
+    updated_at: str,
+) -> None:
+    """Insert or overwrite the single lightweight debrief checkpoint for an attempt."""
+    conn.execute(
+        """
+        INSERT INTO debrief_checkpoints (attempt_id, stage, summary, open_probes_json, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(attempt_id) DO UPDATE SET
+            stage = excluded.stage,
+            summary = excluded.summary,
+            open_probes_json = excluded.open_probes_json,
+            updated_at = excluded.updated_at
+        """,
+        (attempt_id, stage, summary, open_probes_json, updated_at),
+    )
+
+
+# --- Consolidations & Mastery Evidence ---
+
+
+def get_consolidated_interaction_by_attempt_id(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+) -> dict[str, Any] | None:
+    """Fetch a consolidated interaction row by its unique attempt_id, or None if missing."""
+    row = conn.execute(
+        """
+        SELECT
+            consolidation_id,
+            interaction_id,
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            evaluation_id,
+            consolidated_at
+        FROM consolidated_interactions
+        WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "consolidation_id": str(row[0]),
+        "interaction_id": str(row[1]),
+        "attempt_id": str(row[2]),
+        "assessment_id": str(row[3]),
+        "workspace_id": str(row[4]),
+        "evaluation_id": str(row[5]),
+        "consolidated_at": str(row[6]),
+    }
+
+
+def insert_consolidated_interaction(
+    conn: sqlite3.Connection,
+    *,
+    consolidation_id: str,
+    interaction_id: str,
+    attempt_id: str,
+    assessment_id: str,
+    workspace_id: str,
+    evaluation_id: str,
+    consolidated_at: str,
+) -> None:
+    """Insert a consolidated interaction row enforcing 4-way relational integrity."""
+    conn.execute(
+        """
+        INSERT INTO consolidated_interactions (
+            consolidation_id,
+            interaction_id,
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            evaluation_id,
+            consolidated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            consolidation_id,
+            interaction_id,
+            attempt_id,
+            assessment_id,
+            workspace_id,
+            evaluation_id,
+            consolidated_at,
+        ),
+    )
+
+
+def insert_consolidated_objective_evidence(
+    conn: sqlite3.Connection,
+    *,
+    evidence_id: str,
+    consolidation_id: str,
+    objective_id: str,
+    attainment: str,
+    rationale: str,
+    created_at: str,
+) -> None:
+    """Insert a rolled-up objective evidence row for a consolidated interaction."""
+    conn.execute(
+        """
+        INSERT INTO consolidated_objective_evidence (
+            evidence_id,
+            consolidation_id,
+            objective_id,
+            attainment,
+            rationale,
+            created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (evidence_id, consolidation_id, objective_id, attainment, rationale, created_at),
+    )
+
+
+def list_consolidated_evidence_for_mastery(
+    conn: sqlite3.Connection,
+    *,
+    workspace_id: str | None,
+    objective_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """List consolidated objective evidence joined solely against objectives for mastery views.
+
+    Excludes unconsolidated interactions, observations, and raw evaluations by construction.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if workspace_id is not None:
+        clauses.append("ci.workspace_id = ?")
+        params.append(workspace_id)
+    if objective_id is not None:
+        clauses.append("coe.objective_id = ?")
+        params.append(objective_id)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT
+            ci.consolidation_id,
+            ci.attempt_id,
+            ci.assessment_id,
+            ci.workspace_id,
+            ci.evaluation_id,
+            ci.consolidated_at,
+            coe.objective_id,
+            o.title,
+            coe.attainment,
+            coe.rationale
+        FROM consolidated_interactions ci
+        JOIN consolidated_objective_evidence coe ON coe.consolidation_id = ci.consolidation_id
+        JOIN objectives o ON o.objective_id = coe.objective_id
+        {where_sql}
+        ORDER BY ci.consolidated_at ASC, ci.consolidation_id ASC, coe.objective_id ASC
+        """,
+        tuple(params),
+    ).fetchall()
+    return [
+        {
+            "consolidation_id": str(row[0]),
+            "attempt_id": str(row[1]),
+            "assessment_id": str(row[2]),
+            "workspace_id": str(row[3]),
+            "evaluation_id": str(row[4]),
+            "consolidated_at": str(row[5]),
+            "objective_id": str(row[6]),
+            "objective_title": str(row[7]),
+            "attainment": str(row[8]),
+            "rationale": str(row[9]),
+        }
+        for row in rows
+    ]
+
+
 # --- Evaluations ---
 
 
