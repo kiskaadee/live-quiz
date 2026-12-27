@@ -608,27 +608,43 @@ class CoreService:
 
     def _mastery_query(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_scope: Any = params.get("scope")
+        raw_all: Any = params.get("all")
         if raw_scope is not None:
             if not isinstance(raw_scope, str) or raw_scope not in {"workspace", "all"}:
                 raise IpcDomainError(
                     "VALIDATION_ERROR",
                     "Parameter 'scope' must be 'workspace' or 'all'",
                 )
-            if raw_scope == "all" and params.get("workspace_id") is not None:
-                raise IpcDomainError(
-                    "VALIDATION_ERROR",
-                    "scope='all' requires workspace_id to be null",
-                )
-            # Why: mastery.query sends explicit scope='workspace'|'all' rather than boolean 'all';
-            # normalize before delegating to _resolve_scope to reuse workspace existence checks.
-            scope_params: dict[str, Any] = {
-                "all": raw_scope == "all",
-                "workspace_id": params.get("workspace_id"),
-            }
-            scope, workspace_id = self._resolve_scope(scope_params)
+            if raw_all is not None:
+                explicit_all = _optional_bool(params, "all")
+                if (raw_scope == "all") != explicit_all:
+                    raise IpcDomainError(
+                        "VALIDATION_ERROR",
+                        f"Parameter 'scope' ('{raw_scope}') contradicts 'all' ({explicit_all})",
+                    )
+            is_all = raw_scope == "all"
         else:
-            scope, workspace_id = self._resolve_scope(params)
+            is_all = _optional_bool(params, "all")
+
+        if is_all and params.get("workspace_id") is not None:
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "scope='all' (or all=true) requires workspace_id to be null",
+            )
+
+        # Why: mastery.query accepts explicit scope='workspace'|'all' or boolean 'all';
+        # normalize before delegating to _resolve_scope to reuse workspace existence checks.
+        scope_params: dict[str, Any] = {
+            "all": is_all,
+            "workspace_id": params.get("workspace_id"),
+        }
+        scope, workspace_id = self._resolve_scope(scope_params)
         objective_id = _optional_str(params, "objective_id")
+        if objective_id is not None and not objective_id.strip():
+            raise IpcDomainError(
+                "VALIDATION_ERROR",
+                "Parameter 'objective_id' must be a non-empty string or null",
+            )
         return self._mastery.query(
             scope=scope,
             workspace_id=workspace_id,

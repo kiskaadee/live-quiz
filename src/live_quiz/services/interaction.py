@@ -256,7 +256,8 @@ class InteractionService:
     def abandon(self, attempt_id: str, *, reason: str | None = None) -> dict[str, Any]:
         """Transition an OPEN interaction to ABANDONED while retaining all stored evidence."""
         self._session_service.admit_deadline()
-        if reason is not None and (type(reason) is not str or not reason.strip()):
+        raw_reason: Any = reason
+        if raw_reason is not None and (not isinstance(raw_reason, str) or not raw_reason.strip()):
             raise IpcDomainError(
                 "VALIDATION_ERROR",
                 "Abandon reason must be a non-empty string when provided",
