@@ -771,3 +771,36 @@ def test_restore_db_self_restore_preserves_data(tmp_path: Path) -> None:
     assert _list_workspace_ids(db_path) == ["ws-self"]
     if os.name == "posix":
         assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_restore_db_fails_closed_on_locked_live_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-snapshot")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-live")
+    original_bytes = db_path.read_bytes()
+
+    def _raise_busy(_source: Path, _dest: Path) -> Path:
+        err = sqlite3.OperationalError("database is locked")
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    monkeypatch.setattr("live_quiz.store.admin.backup_db", _raise_busy)
+
+    # Why: A locked/busy live DB during pre-restore backup is contention
+    # (MISSING_OR_LOCKED), not corruption; restore_db must fail closed without
+    # writing a forensic copy or overwriting db_path.
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(backup_path, db_path, pre_restore_backup_dir=pre_restore_dir)
+    assert exc_info.value.code == "MISSING_OR_LOCKED"
+
+    assert list(pre_restore_dir.glob("*-pre-restore-corrupt-*.sqlite3")) == []
+    assert db_path.read_bytes() == original_bytes
+    assert _list_workspace_ids(db_path) == ["ws-live", "ws-snapshot"]
+    assert [p for p in db_path.parent.iterdir() if p.name.endswith(".tmp")] == []

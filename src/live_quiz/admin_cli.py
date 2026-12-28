@@ -79,7 +79,7 @@ def _infer_command(argv: Sequence[str]) -> str:
 
 
 def _classify_sqlite_operational_error(exc: sqlite3.OperationalError) -> CliErrorCode:
-    primary_code = exc.sqlite_errorcode & 0xFF
+    primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
     msg = str(exc).lower()
     if primary_code in _INACCESSIBLE_SQLITE_PRIMARY_CODES or any(
         token in msg for token in _INACCESSIBLE_ERROR_TOKENS

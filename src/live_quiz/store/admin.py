@@ -18,6 +18,8 @@ from live_quiz.store.backup import (
     backup_db,
 )
 from live_quiz.store.health import (
+    _INACCESSIBLE_ERROR_TOKENS,  # pyright: ignore[reportPrivateUsage]
+    _INACCESSIBLE_SQLITE_PRIMARY_CODES,  # pyright: ignore[reportPrivateUsage]
     DbErrorCode,
     DbHealthError,
     DbHealthStatus,
@@ -91,6 +93,14 @@ def _apply_migrations_to_path(db_path: Path) -> int:
 def _raise_health_error(status: DbHealthStatus) -> DbHealthError:
     code: DbErrorCode = status.error_code if status.error_code is not None else "MISSING_OR_LOCKED"
     return DbHealthError(code, status.detail)
+
+
+def _is_inaccessible_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    msg = str(exc).lower()
+    return primary_code in _INACCESSIBLE_SQLITE_PRIMARY_CODES or any(
+        token in msg for token in _INACCESSIBLE_ERROR_TOKENS
+    )
 
 
 def provision_db(db_path: Path, *, mode: int = 0o600) -> int:
@@ -247,6 +257,16 @@ def restore_db(
             )
             try:
                 backup_db(db_path, safety_path)
+            except sqlite3.OperationalError as exc:
+                if _is_inaccessible_sqlite_error(exc):
+                    # Why: A locked/busy/inaccessible DB is not corrupt; fail closed
+                    # without capturing a raw forensic copy or overwriting db_path.
+                    raise DbHealthError(
+                        "MISSING_OR_LOCKED",
+                        f"Database is locked or inaccessible during pre-restore backup "
+                        f"({db_path}): {exc}",
+                    ) from exc
+                _preserve_corrupt_db_copy(db_path, pre_restore_backup_dir, timestamp, mode)
             except (BackupVerificationError, sqlite3.DatabaseError):
                 # Why: If the live DB is corrupt, preserve raw forensic evidence
                 # (including WAL/SHM sidecars) before promoting the verified backup.
