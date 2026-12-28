@@ -11,6 +11,7 @@ from live_quiz.store.backup import (
     BackupVerificationError,
     backup_db,
     backup_db_async,
+    prune_backups,
 )
 from live_quiz.store.health import (
     DbErrorCode,
@@ -44,6 +45,7 @@ __all__ = [
     "migrate_db",
     "open_verified_connection",
     "provision_db",
+    "prune_backups",
     "reconcile_startup_attempts",
     "restore_db",
 ]

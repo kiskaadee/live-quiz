@@ -390,3 +390,154 @@ def test_backup_db_creates_missing_parent_dir_at_0700(tmp_path: Path) -> None:
 
     assert stat.S_IMODE(new_bkp_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700
+
+
+def test_prune_backups_exported_from_store_and_backup_modules() -> None:
+    import live_quiz.store as store
+    import live_quiz.store.backup as store_backup
+
+    assert store.prune_backups is store_backup.prune_backups
+
+
+@pytest.mark.parametrize("keep", [0, -1, True])
+def test_prune_backups_rejects_invalid_keep(tmp_path: Path, keep: int) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    with pytest.raises(ValueError, match="keep"):
+        prune_backups(tmp_path / "backups", keep=keep)
+
+
+def test_prune_backups_rejects_empty_suffix(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    with pytest.raises(ValueError, match="suffix"):
+        prune_backups(tmp_path / "backups", keep=1, suffix="")
+
+
+def test_prune_backups_missing_dir_returns_empty(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    missing_dir = tmp_path / "does-not-exist"
+    assert prune_backups(missing_dir, keep=3) == []
+    assert not missing_dir.exists()
+
+
+def test_prune_backups_keeps_newest_by_mtime_with_filename_tiebreak(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+
+    b_old = backup_dir / "b-old.sqlite3"
+    a_tie = backup_dir / "a-tie.sqlite3"
+    c_tie = backup_dir / "c-tie.sqlite3"
+    d_new = backup_dir / "d-new.sqlite3"
+
+    for path, mtime in (
+        (b_old, 1000.0),
+        (a_tie, 2000.0),
+        (c_tie, 2000.0),
+        (d_new, 3000.0),
+    ):
+        path.write_bytes(b"backup")
+        os.utime(path, (mtime, mtime))
+
+    deleted = prune_backups(backup_dir, keep=2)
+
+    assert deleted == [a_tie, b_old]
+    assert d_new.exists()
+    assert c_tie.exists()
+    assert not a_tie.exists()
+    assert not b_old.exists()
+
+
+def test_prune_backups_ignores_non_matching_and_non_regular_entries(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+
+    old_1 = backup_dir / "old-1.sqlite3"
+    old_2 = backup_dir / "old-2.sqlite3"
+    new_1 = backup_dir / "new-1.sqlite3"
+    for path, mtime in (
+        (old_1, 1000.0),
+        (old_2, 2000.0),
+        (new_1, 3000.0),
+    ):
+        path.write_bytes(b"backup")
+        os.utime(path, (mtime, mtime))
+
+    subdir = backup_dir / "dir.sqlite3"
+    subdir.mkdir()
+    staging = backup_dir / ".new-1.sqlite3.tmp"
+    staging.write_bytes(b"staging")
+    wal = backup_dir / "old-1.sqlite3-wal"
+    wal.write_bytes(b"wal")
+    shm = backup_dir / "old-1.sqlite3-shm"
+    shm.write_bytes(b"shm")
+    notes = backup_dir / "notes.txt"
+    notes.write_text("keep me", encoding="utf-8")
+    target = tmp_path / "outside-target.sqlite3"
+    target.write_bytes(b"target")
+    symlink_entry = backup_dir / "link.sqlite3"
+    if os.name == "posix":
+        symlink_entry.symlink_to(target)
+        os.utime(target, (100.0, 100.0))
+
+    deleted = prune_backups(backup_dir, keep=1)
+
+    assert deleted == [old_2, old_1]
+    assert new_1.exists()
+    assert not old_1.exists()
+    assert not old_2.exists()
+    assert subdir.is_dir()
+    assert staging.exists()
+    assert wal.exists()
+    assert shm.exists()
+    assert notes.exists()
+    if os.name == "posix":
+        assert symlink_entry.is_symlink()
+        assert target.exists()
+
+
+@pytest.mark.parametrize("keep", [2, 5])
+def test_prune_backups_when_count_within_keep_deletes_nothing(tmp_path: Path, keep: int) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+
+    first = backup_dir / "first.sqlite3"
+    second = backup_dir / "second.sqlite3"
+    first.write_bytes(b"1")
+    second.write_bytes(b"2")
+
+    assert prune_backups(backup_dir, keep=keep) == []
+    assert first.exists()
+    assert second.exists()
+
+
+def test_prune_backups_respects_custom_suffix(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+
+    old_bak = backup_dir / "old.bak"
+    new_bak = backup_dir / "new.bak"
+    sqlite_file = backup_dir / "keep.sqlite3"
+    for path, mtime in (
+        (old_bak, 1000.0),
+        (new_bak, 2000.0),
+        (sqlite_file, 500.0),
+    ):
+        path.write_bytes(b"data")
+        os.utime(path, (mtime, mtime))
+
+    deleted = prune_backups(backup_dir, keep=1, suffix=".bak")
+
+    assert deleted == [old_bak]
+    assert not old_bak.exists()
+    assert new_bak.exists()
+    assert sqlite_file.exists()

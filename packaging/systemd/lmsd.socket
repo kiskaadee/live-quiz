@@ -1,0 +1,15 @@
+[Unit]
+Description=live-quiz lmsd private AF_UNIX IPC socket
+
+[Socket]
+Accept=no
+ListenStream=/run/live-quiz/lmsd.sock
+RuntimeDirectory=live-quiz
+RuntimeDirectoryMode=0755
+SocketMode=0660
+SocketUser=lmsd
+SocketGroup=live-quiz
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
