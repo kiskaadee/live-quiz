@@ -339,6 +339,116 @@ def test_backup_creates_verified_private_copy(
     assert _read_sentinel(backup_path) == "before"
 
 
+def test_backup_without_keep_returns_empty_pruned_list(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "live.sqlite3"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    older = backup_dir / "bkp-1.sqlite3"
+    older.write_bytes(b"older")
+    os.utime(older, (1000.0, 1000.0))
+
+    dest_path = backup_dir / "bkp-2.sqlite3"
+    provision_db(db_path)
+
+    exit_code = admin_cli.main(
+        ["--json", "backup", "--db-path", str(db_path), "--dest", str(dest_path)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is True
+    data = cast(dict[str, Any], payload["data"])
+    assert data["pruned"] == []
+    assert older.exists()
+    assert dest_path.exists()
+
+
+def test_backup_keep_prunes_older_backups_and_reports_pruned_paths(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "live.sqlite3"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    provision_db(db_path)
+
+    bkp_1 = backup_dir / "bkp-1.sqlite3"
+    bkp_2 = backup_dir / "bkp-2.sqlite3"
+    bkp_3 = backup_dir / "bkp-3.sqlite3"
+    for path, mtime in (
+        (bkp_1, 1000.0),
+        (bkp_2, 2000.0),
+        (bkp_3, 3000.0),
+    ):
+        path.write_bytes(b"old")
+        os.utime(path, (mtime, mtime))
+
+    notes = backup_dir / "notes.txt"
+    notes.write_text("unrelated", encoding="utf-8")
+
+    bkp_4 = backup_dir / "bkp-4.sqlite3"
+    exit_code = admin_cli.main(
+        [
+            "--json",
+            "backup",
+            "--db-path",
+            str(db_path),
+            "--dest",
+            str(bkp_4),
+            "--keep",
+            "2",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is True
+    data = cast(dict[str, Any], payload["data"])
+    assert data["pruned"] == [str(bkp_2), str(bkp_1)]
+    assert bkp_4.exists()
+    assert bkp_3.exists()
+    assert not bkp_2.exists()
+    assert not bkp_1.exists()
+    assert notes.exists()
+
+
+@pytest.mark.parametrize("keep_value", ["0", "-1"])
+def test_backup_rejects_non_positive_keep(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    keep_value: str,
+) -> None:
+    db_path = tmp_path / "live.sqlite3"
+    dest_path = tmp_path / "backups" / "snapshot.sqlite3"
+    provision_db(db_path)
+
+    exit_code = admin_cli.main(
+        [
+            "--json",
+            "backup",
+            "--db-path",
+            str(db_path),
+            "--dest",
+            str(dest_path),
+            "--keep",
+            keep_value,
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    payload = _parse_json_stdout(captured.out)
+    assert payload["ok"] is False
+    error = cast(dict[str, Any], payload["error"])
+    assert error["code"] == "VALIDATION_ERROR"
+    assert not dest_path.exists()
+
+
 def test_restore_replaces_db_with_safety_backup(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

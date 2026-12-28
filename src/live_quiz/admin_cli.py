@@ -23,7 +23,7 @@ from live_quiz.store.admin import (
     provision_db,
     restore_db,
 )
-from live_quiz.store.backup import BackupVerificationError
+from live_quiz.store.backup import BackupVerificationError, prune_backups
 from live_quiz.store.health import DbHealthError
 
 _ADMIN_COMMANDS: frozenset[str] = frozenset(
@@ -144,6 +144,12 @@ def build_parser(*, json_mode: bool = False) -> argparse.ArgumentParser:
     )
     backup_parser.add_argument("--db-path", type=Path, required=True)
     backup_parser.add_argument("--dest", type=Path, required=True)
+    backup_parser.add_argument(
+        "--keep",
+        type=int,
+        default=None,
+        help="Retain only the newest N backups in the destination directory.",
+    )
 
     restore_parser = subparsers.add_parser(
         "restore",
@@ -240,6 +246,9 @@ def _run_command(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
     if command == "backup":
         db_path = args.db_path
         dest: Path = args.dest
+        keep: int | None = args.keep
+        if keep is not None and keep < 1:
+            raise ValueError(f"--keep must be >= 1, got {keep!r}")
         status = inspect_db_health(db_path)
         if not status.ok and status.error_code != "MIGRATION_REQUIRED":
             code = status.error_code if status.error_code is not None else "MISSING_OR_LOCKED"
@@ -247,11 +256,16 @@ def _run_command(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
         backup_db(db_path, dest)
         if os.name == "posix":
             os.chmod(dest, 0o600)
+        pruned = prune_backups(dest.parent, keep=keep) if keep is not None else []
         data = {
             "db_path": str(db_path),
             "dest": str(dest),
+            "pruned": [str(p) for p in pruned],
         }
-        return data, f"backed up {db_path} to {dest}"
+        plain_message = f"backed up {db_path} to {dest}"
+        if pruned:
+            plain_message = f"{plain_message} (pruned {len(pruned)} old backup(s))"
+        return data, plain_message
 
     if command == "restore":
         backup_path: Path = args.backup_path
@@ -303,6 +317,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         data, plain_message = _run_command(args)
+    except ValueError as exc:
+        return _emit_error(
+            command=command,
+            code="VALIDATION_ERROR",
+            message=str(exc),
+            as_json=as_json,
+        )
     except DbHealthError as exc:
         code = _DB_TO_CLI_ERROR.get(exc.code, "MISSING_OR_LOCKED")
         return _emit_error(command=command, code=code, message=exc.detail, as_json=as_json)

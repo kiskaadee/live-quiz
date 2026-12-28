@@ -131,3 +131,34 @@ async def backup_db_async(
         dest_path,
         pages_per_step=pages_per_step,
     )
+
+
+def prune_backups(
+    backup_dir: Path,
+    *,
+    keep: int,
+    suffix: str = ".sqlite3",
+) -> list[Path]:
+    """Delete older backup files in ``backup_dir``, retaining the newest ``keep`` entries."""
+    if keep < 1:
+        raise ValueError(f"keep must be >= 1, got {keep!r}")
+    if not backup_dir.exists():
+        return []
+
+    candidates: list[tuple[int, str, Path]] = []
+    for entry in backup_dir.iterdir():
+        if entry.name.startswith(".") or not entry.name.endswith(suffix):
+            continue
+        if not entry.is_file():
+            continue
+        candidates.append((entry.stat().st_mtime_ns, entry.name, entry))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    to_delete = [entry for _, _, entry in candidates[keep:]]
+    if not to_delete:
+        return []
+
+    for path in to_delete:
+        path.unlink(missing_ok=True)
+    _fsync_path(backup_dir, is_directory=True)
+    return to_delete
