@@ -8,9 +8,9 @@
 
 ## 1. Security & Privilege Boundary
 
-- `learningctl` is the **sole interface** between AI agent skills (`skills/`) and `lmsd` (communicating over private typed UDS IPC; see `DEF-05`).
+- `learningctl` is the **sole interface** between AI agent skills (`skills/`) and `lmsd` (communicating over private typed UDS IPC, `ipc_version: 1`, in `src/live_quiz/ipc/protocol.py`).
 - Agents and learner shells MUST NOT access the SQLite database file directly (`0600` dedicated OS service account).
-- **Explicitly Excluded Admin Operations:** Host provisioning, database schema migrations, and backup restores are strictly excluded from `learningctl` and confined to out-of-band admin tooling (`DEF-05`).
+- **Explicitly Excluded Admin Operations:** Host provisioning, database schema migrations, and backup restores are strictly excluded from `learningctl` and confined to the out-of-band `lmsd-admin` CLI (`src/live_quiz/admin_cli.py`).
 
 ---
 
@@ -89,7 +89,7 @@ Every `learningctl --json` command emits a single JSON object with required `cli
 
 ### Global Flags & Socket Override
 - **`--json`** — Emit a single JSON envelope (`cli_schema_version: 1`) on `stdout` for both success and error responses (including `argparse` validation errors).
-- **`--socket-path <path>`** — Override the `lmsd` AF_UNIX socket path for a single invocation. Defaults to `$LIVE_QUIZ_SOCKET_PATH` when set and non-whitespace, otherwise `~/.local/state/live-quiz/lmsd.sock`. Ignored by offline `validate`.
+- **`--socket-path <path>`** — Override the `lmsd` AF_UNIX socket path for a single invocation. Defaults to `$LIVE_QUIZ_SOCKET_PATH` when set and non-whitespace, otherwise `~/.local/state/live-quiz/lmsd.sock`. Ignored by offline `validate`. *(System-wide systemd deployments using `packaging/systemd/lmsd.socket` listen on `/run/live-quiz/lmsd.sock` with `SocketGroup=live-quiz` and mode `0660`; set `LIVE_QUIZ_SOCKET_PATH=/run/live-quiz/lmsd.sock` or pass `--socket-path /run/live-quiz/lmsd.sock` on those hosts.)*
 
 ### 4.1 Workspace & Initialization
 - **`learningctl init [--name <name>] [--json]`**

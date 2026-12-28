@@ -16,7 +16,7 @@ All live issue state, milestone sequencing, and card transitions live on GitHub 
 ## Repository Architecture & Canonical Specifications
 
 This repository houses two cooperating products:
-1. **Unified Local LMS (`src/live_quiz/`):** Single `lmsd` daemon (stdlib `sqlite3` persistence + private UDS IPC + loopback FastAPI HTTP server + bundled offline Vite Plus SPA) and narrow `learningctl` CLI (plus offline `validate`).
+1. **Unified Local LMS (`src/live_quiz/`):** Single `lmsd` daemon (stdlib `sqlite3` persistence + private UDS IPC + loopback FastAPI HTTP server + bundled offline Vite SPA), out-of-band `lmsd-admin` operator CLI, narrow `learningctl` CLI (plus offline `validate`), and hardened systemd unit templates in `packaging/systemd/`.
 2. **Portable Reference Skills (`skills/`):** Agent skills (`learning-objectives`, `quiz-designer`, `quiz-evaluator`, `tutor`) targeting `learningctl --json`.
 
 Authoritative design & verification references:
@@ -34,6 +34,6 @@ Authoritative design & verification references:
   - `uv run ruff check .`
   - `uv run pyright`
 - **Hard Architectural Boundaries:**
-  - `learningctl` never provisions or migrates the global SQLite database and never accesses `sqlite3` directly (except offline `validate`, which touches zero DB/UDS state).
+  - `learningctl` never provisions or migrates the global SQLite database and never accesses `sqlite3`, `live_quiz.store`, or `live_quiz.admin_cli` directly (except offline `validate`, which touches zero DB/UDS state; guarded by `tests/test_store_admin.py`).
   - HTTP routes in `lmsd` bind strictly to loopback (`127.0.0.1` / `::1`) and never expose `rubric.json`, grading logic, or cross-assessment data.
   - Zero LLM provider SDK imports, prompt templates, or standalone `--questionnaire <path> --output <path>` execution paths inside `src/live_quiz/`.
