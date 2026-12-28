@@ -16,6 +16,7 @@ PrivateDevices=true
 StateDirectory=live-quiz
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/live-quiz /run/live-quiz
+# Note: For venv or Nix deployments, override ExecStart= with absolute paths via a systemd drop-in.
 ExecStart=/usr/bin/env lmsd --db-path /var/lib/live-quiz/lms.sqlite3 --socket-path /run/live-quiz/lmsd.sock --http-host 127.0.0.1 --http-port 8765 --idle-timeout-s 300
 Restart=on-failure
 RestartSec=2

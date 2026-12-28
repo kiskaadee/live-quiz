@@ -78,9 +78,13 @@ def detect_systemd_socket(
     source_env = os.environ if env is None else env
     if source_env.get("LISTEN_PID") != str(os.getpid()) or source_env.get("LISTEN_FDS") != "1":
         return None
-    if fd_factory is not None:
-        return fd_factory(3)
-    return socket.socket(fileno=3)
+    sock = fd_factory(3) if fd_factory is not None else socket.socket(fileno=3)
+    if env is None:
+        # Why: Clear LISTEN_* from os.environ after adoption per sd_listen_fds(3)
+        # so child processes or repeated calls do not re-adopt fd 3.
+        for var in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+            os.environ.pop(var, None)
+    return sock
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -157,12 +161,22 @@ async def _idle_exit_loop(
     stop_event: asyncio.Event,
 ) -> None:
     """Set ``stop_event`` after ``idle_timeout_s`` with no active attempt or IPC activity."""
-    poll_interval_s = min(0.05, idle_timeout_s / 4.0)
+    poll_interval_s = min(1.0, idle_timeout_s / 4.0)
     while not stop_event.is_set():
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_s)
         except TimeoutError:
-            if queries.get_active_attempt(conn) is not None:
+            try:
+                active_attempt = queries.get_active_attempt(conn)
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Transient SQLite error during idle check; "
+                    "refreshing activity and retrying: %s",
+                    exc,
+                )
+                touch_activity()
+                continue
+            if active_attempt is not None:
                 # Why: AC-SVC-02 forbids idle exit while an attempt is ACTIVE;
                 # refreshing activity guarantees a full idle window after pause/terminate.
                 touch_activity()

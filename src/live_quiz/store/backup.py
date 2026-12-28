@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+from collections.abc import Collection
 from pathlib import Path
 from urllib.parse import quote
 
@@ -138,18 +139,24 @@ def prune_backups(
     *,
     keep: int,
     suffix: str = ".sqlite3",
+    exclude: Collection[Path] = (),
 ) -> list[Path]:
     """Delete older backup files in ``backup_dir``, retaining the newest ``keep`` entries."""
-    if keep < 1:
+    if isinstance(keep, bool) or keep < 1:
         raise ValueError(f"keep must be >= 1, got {keep!r}")
+    if not suffix:
+        raise ValueError("suffix must be non-empty")
     if not backup_dir.exists():
         return []
 
+    excluded_paths = {path.resolve() for path in exclude}
     candidates: list[tuple[int, str, Path]] = []
     for entry in backup_dir.iterdir():
         if entry.name.startswith(".") or not entry.name.endswith(suffix):
             continue
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.resolve() in excluded_paths:
             continue
         candidates.append((entry.stat().st_mtime_ns, entry.name, entry))
 

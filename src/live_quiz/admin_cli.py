@@ -256,7 +256,16 @@ def _run_command(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
         backup_db(db_path, dest)
         if os.name == "posix":
             os.chmod(dest, 0o600)
-        pruned = prune_backups(dest.parent, keep=keep) if keep is not None else []
+        pruned = (
+            prune_backups(
+                dest.parent,
+                keep=keep,
+                suffix=dest.suffix or ".sqlite3",
+                exclude=(db_path,),
+            )
+            if keep is not None
+            else []
+        )
         data = {
             "db_path": str(db_path),
             "dest": str(dest),
