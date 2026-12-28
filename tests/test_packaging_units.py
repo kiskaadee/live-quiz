@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import shlex
 from pathlib import Path
 
 import pytest
@@ -18,10 +19,24 @@ BACKUP_TIMER = SYSTEMD_DIR / "lmsd-backup.timer"
 
 def _parse_unit(path: Path) -> configparser.RawConfigParser:
     assert path.is_file(), f"Missing systemd unit template: {path}"
-    parser = configparser.RawConfigParser(strict=False)
+    parser = configparser.RawConfigParser(strict=True)
     parser.optionxform = lambda optionstr: optionstr  # preserve systemd key casing
     parser.read(path, encoding="utf-8")
     return parser
+
+
+def _extract_flag_value(tokens: list[str], flag: str) -> str:
+    assert flag in tokens, f"Missing {flag} in {tokens!r}"
+    idx = tokens.index(flag)
+    assert idx + 1 < len(tokens), f"Flag {flag} missing value in {tokens!r}"
+    return tokens[idx + 1]
+
+
+def _backup_command_tokens(exec_start: str) -> list[str]:
+    outer = shlex.split(exec_start)
+    if len(outer) >= 3 and outer[0] in {"/bin/sh", "sh"} and outer[1] == "-c":
+        return shlex.split(outer[2])
+    return outer
 
 
 class TestLmsdSocketUnit:
@@ -30,13 +45,14 @@ class TestLmsdSocketUnit:
     def test_exists(self) -> None:
         assert LMSD_SOCKET.is_file(), f"Expected unit file at {LMSD_SOCKET}"
 
-    def test_socket_section_hardening_and_lifecycle(self) -> None:
+    def test_socket_section(self) -> None:
         unit = _parse_unit(LMSD_SOCKET)
         assert unit.has_section("Socket"), "Missing [Socket] section"
 
         assert unit.get("Socket", "Accept") == "no"
         listen_stream = unit.get("Socket", "ListenStream").strip()
         assert listen_stream, "ListenStream must be non-empty"
+        assert unit.get("Socket", "RuntimeDirectoryMode") == "0755"
         assert unit.get("Socket", "SocketMode") == "0660"
         assert unit.get("Socket", "SocketUser") == "lmsd"
         assert unit.get("Socket", "SocketGroup") == "live-quiz"
@@ -60,7 +76,7 @@ class TestLmsdServiceUnit:
         assert "lmsd.socket" in unit.get("Unit", "Requires").split()
         assert "lmsd.socket" in unit.get("Unit", "After").split()
 
-    def test_service_hardening_and_idle_timeout(self) -> None:
+    def test_service_hardening(self) -> None:
         unit = _parse_unit(LMSD_SERVICE)
         assert unit.has_section("Service"), "Missing [Service] section"
 
@@ -71,6 +87,10 @@ class TestLmsdServiceUnit:
         assert unit.get("Service", "ProtectSystem") == "strict"
         assert unit.get("Service", "ProtectHome") == "true"
         assert unit.get("Service", "PrivateTmp") == "true"
+        assert unit.get("Service", "PrivateDevices") == "true"
+        assert unit.get("Service", "StateDirectory") == "live-quiz"
+        assert unit.get("Service", "StateDirectoryMode") == "0700"
+        assert unit.get("Service", "ReadWritePaths").strip()
 
         exec_start = unit.get("Service", "ExecStart").strip()
         assert "lmsd" in exec_start
@@ -83,7 +103,7 @@ class TestBackupServiceUnit:
     def test_exists(self) -> None:
         assert BACKUP_SERVICE.is_file(), f"Expected unit file at {BACKUP_SERVICE}"
 
-    def test_backup_service_hardening_and_command(self) -> None:
+    def test_backup_service_hardening(self) -> None:
         unit = _parse_unit(BACKUP_SERVICE)
         assert unit.has_section("Service"), "Missing [Service] section"
 
@@ -93,6 +113,9 @@ class TestBackupServiceUnit:
         assert unit.get("Service", "UMask") == "0077"
         assert unit.get("Service", "NoNewPrivileges") == "true"
         assert unit.get("Service", "ProtectSystem") == "strict"
+        assert unit.get("Service", "ProtectHome") == "true"
+        assert unit.get("Service", "PrivateTmp") == "true"
+        assert unit.get("Service", "ReadWritePaths").strip()
 
         exec_start = unit.get("Service", "ExecStart").strip()
         assert "lmsd-admin" in exec_start
@@ -131,6 +154,27 @@ def test_service_never_root_or_permissive_umask(unit_path: Path) -> None:
     group = unit.get("Service", "Group", fallback="").strip()
     umask = unit.get("Service", "UMask", fallback="").strip()
 
-    assert user != "root", f"{unit_path.name} must not run as root"
-    assert group != "root", f"{unit_path.name} must not run with root group"
-    assert umask not in {"0000", "0022"}, f"{unit_path.name} must not use permissive UMask={umask}"
+    assert user and user != "root", f"{unit_path.name} must set a non-root User"
+    assert group and group != "root", f"{unit_path.name} must set a non-root Group"
+    assert umask and umask not in {"0000", "0022"}, (
+        f"{unit_path.name} must not use permissive UMask={umask}"
+    )
+
+
+def test_cross_unit_paths_and_thresholds_align() -> None:
+    socket_unit = _parse_unit(LMSD_SOCKET)
+    service_unit = _parse_unit(LMSD_SERVICE)
+    backup_unit = _parse_unit(BACKUP_SERVICE)
+
+    listen_stream = socket_unit.get("Socket", "ListenStream").strip()
+    assert Path(listen_stream).is_absolute(), f"ListenStream must be absolute: {listen_stream!r}"
+
+    service_tokens = shlex.split(service_unit.get("Service", "ExecStart").strip())
+    backup_tokens = _backup_command_tokens(backup_unit.get("Service", "ExecStart").strip())
+
+    assert _extract_flag_value(service_tokens, "--socket-path") == listen_stream
+    assert _extract_flag_value(service_tokens, "--db-path") == _extract_flag_value(
+        backup_tokens, "--db-path"
+    )
+    assert float(_extract_flag_value(service_tokens, "--idle-timeout-s")) > 0
+    assert int(_extract_flag_value(backup_tokens, "--keep")) >= 1

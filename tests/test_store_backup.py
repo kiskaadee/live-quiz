@@ -399,12 +399,19 @@ def test_prune_backups_exported_from_store_and_backup_modules() -> None:
     assert store.prune_backups is store_backup.prune_backups
 
 
-@pytest.mark.parametrize("keep", [0, -1])
-def test_prune_backups_rejects_non_positive_keep(tmp_path: Path, keep: int) -> None:
+@pytest.mark.parametrize("keep", [0, -1, True])
+def test_prune_backups_rejects_invalid_keep(tmp_path: Path, keep: int) -> None:
     from live_quiz.store.backup import prune_backups
 
     with pytest.raises(ValueError, match="keep"):
         prune_backups(tmp_path / "backups", keep=keep)
+
+
+def test_prune_backups_rejects_empty_suffix(tmp_path: Path) -> None:
+    from live_quiz.store.backup import prune_backups
+
+    with pytest.raises(ValueError, match="suffix"):
+        prune_backups(tmp_path / "backups", keep=1, suffix="")
 
 
 def test_prune_backups_missing_dir_returns_empty(tmp_path: Path) -> None:
@@ -471,10 +478,16 @@ def test_prune_backups_ignores_non_matching_and_non_regular_entries(tmp_path: Pa
     shm.write_bytes(b"shm")
     notes = backup_dir / "notes.txt"
     notes.write_text("keep me", encoding="utf-8")
+    target = tmp_path / "outside-target.sqlite3"
+    target.write_bytes(b"target")
+    symlink_entry = backup_dir / "link.sqlite3"
+    if os.name == "posix":
+        symlink_entry.symlink_to(target)
+        os.utime(target, (100.0, 100.0))
 
     deleted = prune_backups(backup_dir, keep=1)
 
-    assert set(deleted) == {old_1, old_2}
+    assert deleted == [old_2, old_1]
     assert new_1.exists()
     assert not old_1.exists()
     assert not old_2.exists()
@@ -483,6 +496,9 @@ def test_prune_backups_ignores_non_matching_and_non_regular_entries(tmp_path: Pa
     assert wal.exists()
     assert shm.exists()
     assert notes.exists()
+    if os.name == "posix":
+        assert symlink_entry.is_symlink()
+        assert target.exists()
 
 
 @pytest.mark.parametrize("keep", [2, 5])

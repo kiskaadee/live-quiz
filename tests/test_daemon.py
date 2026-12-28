@@ -1037,6 +1037,100 @@ def test_daemon_idle_exit_waits_while_attempt_is_active(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_daemon_idle_exit_deferred_by_non_session_ipc_activity(tmp_path: Path) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "lmsd.sock"
+    _create_migrated_db(db_path)
+
+    idle_timeout_s = 0.2
+    daemon = LmsdDaemon(
+        DaemonConfig(
+            db_path=db_path,
+            socket_path=socket_path,
+            http_host="127.0.0.1",
+            http_port=0,
+            idle_timeout_s=idle_timeout_s,
+        )
+    )
+
+    async def scenario() -> None:
+        serve_task = asyncio.create_task(daemon.serve_forever())
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not socket_path.exists():
+                if serve_task.done():
+                    await serve_task
+                    raise AssertionError("Daemon exited before creating IPC socket")
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise AssertionError("Timed out waiting for daemon IPC socket")
+                await asyncio.sleep(0.01)
+
+            # Issue repeated read-only status calls with NO ACTIVE attempt past idle_timeout_s.
+            for _ in range(7):
+                status = await asyncio.to_thread(send_request, socket_path, "status", {"all": True})
+                assert status["active_attempt"] is None
+                assert not serve_task.done(), (
+                    "Daemon must stay alive while non-session IPC activity continues"
+                )
+                await asyncio.sleep(0.06)
+
+            assert not serve_task.done()
+
+            # Once IPC traffic stops, the daemon should exit cleanly after idle_timeout_s.
+            await asyncio.wait_for(serve_task, timeout=3.0)
+            assert not socket_path.exists()
+            assert daemon.http_port is None
+        finally:
+            if not serve_task.done():
+                serve_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await serve_task
+
+    asyncio.run(scenario())
+
+
+def test_daemon_start_adopts_systemd_socket_without_unlinking_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "lms.sqlite3"
+    socket_path = tmp_path / "systemd-adopted.sock"
+    _create_migrated_db(db_path)
+
+    prebound = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        prebound.bind(str(socket_path))
+        prebound.listen(8)
+        prebound.setblocking(False)
+
+        monkeypatch.setattr("live_quiz.daemon.detect_systemd_socket", lambda: prebound)
+
+        daemon = LmsdDaemon(
+            DaemonConfig(
+                db_path=db_path,
+                socket_path=socket_path,
+                http_host="127.0.0.1",
+                http_port=0,
+            )
+        )
+
+        async def scenario() -> None:
+            await daemon.start()
+            try:
+                status = await asyncio.to_thread(send_request, socket_path, "status", {"all": True})
+                assert status["active_attempt"] is None
+            finally:
+                await daemon.stop()
+
+            # Externally managed systemd socket path must remain intact after stop().
+            assert socket_path.exists()
+
+        asyncio.run(scenario())
+    finally:
+        with contextlib.suppress(OSError):
+            prebound.close()
+        socket_path.unlink(missing_ok=True)
+
+
 def test_detect_systemd_socket_adopts_fd_3_when_env_matches(tmp_path: Path) -> None:
     from live_quiz.daemon import detect_systemd_socket
 
@@ -1064,6 +1158,9 @@ def test_detect_systemd_socket_adopts_fd_3_when_env_matches(tmp_path: Path) -> N
         {},
         {"LISTEN_PID": str(os.getpid())},
         {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "0"},
+        {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2"},
+        {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": ""},
+        {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "abc"},
         {"LISTEN_PID": str(os.getpid() + 1), "LISTEN_FDS": "1"},
         {"LISTEN_FDS": "1"},
     ],
@@ -1084,32 +1181,46 @@ def test_detect_systemd_socket_returns_none_when_inactive(
     assert not called
 
 
+def test_detect_systemd_socket_propagates_bad_fd_oserror() -> None:
+    from live_quiz.daemon import detect_systemd_socket
+
+    def _failing_fd_factory(fd: int) -> socket.socket:
+        raise OSError(errno.EBADF, f"bad fd: {fd}")
+
+    with pytest.raises(OSError) as exc_info:
+        detect_systemd_socket(
+            env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"},
+            fd_factory=_failing_fd_factory,
+        )
+    assert exc_info.value.errno == errno.EBADF
+
+
 def test_ipc_server_serves_prebound_listening_socket_without_unlinking_on_stop(
     tmp_path: Path,
 ) -> None:
     socket_path = tmp_path / "prebound.sock"
     prebound = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    prebound.bind(str(socket_path))
-    prebound.listen(8)
-    prebound.setblocking(False)
-
-    async def scenario() -> None:
-        server = IpcServer(
-            socket_path,
-            lambda req: {"echo": req.method, "ok": True},
-            listening_socket=prebound,
-        )
-        await server.start()
-        try:
-            response = await asyncio.to_thread(send_request, socket_path, "status", {})
-            assert response == {"echo": "status", "ok": True}
-        finally:
-            await server.stop()
-
-        # Externally managed socket path must remain intact after stop().
-        assert socket_path.exists()
-
     try:
+        prebound.bind(str(socket_path))
+        prebound.listen(8)
+        prebound.setblocking(False)
+
+        async def scenario() -> None:
+            server = IpcServer(
+                socket_path,
+                lambda req: {"echo": req.method, "ok": True},
+                listening_socket=prebound,
+            )
+            await server.start()
+            try:
+                response = await asyncio.to_thread(send_request, socket_path, "status", {})
+                assert response == {"echo": "status", "ok": True}
+            finally:
+                await server.stop()
+
+            # Externally managed socket path must remain intact after stop().
+            assert socket_path.exists()
+
         asyncio.run(scenario())
     finally:
         with contextlib.suppress(OSError):
