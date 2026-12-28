@@ -17,6 +17,7 @@ from live_quiz.store.admin import (
     inspect_db_health,
     migrate_db,
     provision_db,
+    restore_db,
 )
 from live_quiz.store.health import DbHealthError
 from live_quiz.store.schema import CURRENT_SCHEMA_VERSION
@@ -440,13 +441,14 @@ def _assert_ast_isolates_store_and_sqlite3(source: str, *, filename: str) -> Non
     """Assert that source never imports or accesses live_quiz.store or sqlite3."""
     tree = ast.parse(source, filename=filename)
 
-    forbidden_prefixes = ("live_quiz.store", "sqlite3")
-    forbidden_relative_prefixes = ("store",)
+    forbidden_prefixes = ("live_quiz.store", "live_quiz.admin_cli", "sqlite3")
+    forbidden_relative_prefixes = ("store", "admin_cli")
     forbidden_names = {
         "provision_db",
         "migrate_db",
         "backup_db",
         "backup_db_async",
+        "restore_db",
         "inspect_db_health",
         "open_verified_connection",
         "apply_migrations",
@@ -454,6 +456,7 @@ def _assert_ast_isolates_store_and_sqlite3(source: str, *, filename: str) -> Non
         "configure_connection",
         "sqlite3",
         "admin",
+        "admin_cli",
         "store",
     }
 
@@ -496,10 +499,16 @@ def test_cli_ast_isolates_store_admin_and_sqlite3() -> None:
     "snippet",
     [
         "from live_quiz import store",
+        "from live_quiz import admin_cli",
+        "from live_quiz.admin_cli import main",
         "from . import store",
+        "from . import admin_cli",
         "from .store import health",
         "from .store.admin import migrate_db",
+        "from .admin_cli import main",
+        "from . import restore_db",
         "live_quiz.store.apply_migrations()",
+        "live_quiz.admin_cli.main()",
         "from . import reconcile_startup_attempts",
         "from . import configure_connection",
     ],
@@ -538,3 +547,260 @@ def test_learningctl_main_does_not_create_db_or_touch_store_admin(
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert list(tmp_path.rglob("*.sqlite*")) == []
     assert list(tmp_path.rglob("*.db")) == []
+
+
+def _insert_workspace(db_path: Path, workspace_id: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO workspaces (workspace_id, root_path, label, created_at) "
+            "VALUES (?, ?, ?, '2026-12-27T00:00:00Z')",
+            (workspace_id, f"/tmp/{workspace_id}", workspace_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _list_workspace_ids(db_path: Path) -> list[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute("SELECT workspace_id FROM workspaces ORDER BY workspace_id").fetchall()
+        return [str(row[0]) for row in rows]
+    finally:
+        conn.close()
+
+
+def test_restore_db_round_trip_over_existing_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-marker")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-mutated")
+    assert _list_workspace_ids(db_path) == ["ws-marker", "ws-mutated"]
+
+    version = restore_db(backup_path, db_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert _list_workspace_ids(db_path) == ["ws-marker"]
+    status = inspect_db_health(db_path)
+    assert status.ok is True
+    assert status.schema_version == CURRENT_SCHEMA_VERSION
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_restore_db_creates_private_parent_dirs_for_missing_target(tmp_path: Path) -> None:
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    provision_db(source_path)
+    _insert_workspace(source_path, "ws-seed")
+    backup_db(source_path, backup_path)
+
+    nested_dir = tmp_path / "nested"
+    state_dir = nested_dir / "state"
+    target_path = state_dir / "lms.sqlite3"
+
+    version = restore_db(backup_path, target_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert target_path.is_file()
+    assert _list_workspace_ids(target_path) == ["ws-seed"]
+    assert inspect_db_health(target_path).ok is True
+    if os.name == "posix":
+        assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(target_path.stat().st_mode) == 0o600
+
+
+def test_restore_db_writes_pre_restore_safety_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-before")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-live")
+
+    version = restore_db(backup_path, db_path, pre_restore_backup_dir=pre_restore_dir)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert _list_workspace_ids(db_path) == ["ws-before"]
+    if os.name == "posix":
+        assert stat.S_IMODE(pre_restore_dir.stat().st_mode) == 0o700
+
+    safety_backups = [
+        p for p in pre_restore_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")
+    ]
+    assert len(safety_backups) == 1
+    safety_backup = safety_backups[0]
+    assert inspect_db_health(safety_backup).ok is True
+    assert _list_workspace_ids(safety_backup) == ["ws-before", "ws-live"]
+    if os.name == "posix":
+        assert stat.S_IMODE(safety_backup.stat().st_mode) == 0o600
+
+
+def test_restore_db_rejects_missing_backup_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    missing_backup = tmp_path / "backups" / "missing.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-keep")
+
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(missing_backup, db_path)
+
+    assert exc_info.value.code == "NOT_PROVISIONED"
+    assert _list_workspace_ids(db_path) == ["ws-keep"]
+
+
+def test_restore_db_rejects_corrupt_backup_and_leaves_no_temp_files(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    corrupt_backup = tmp_path / "backups" / "corrupt.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-keep")
+    original_bytes = db_path.read_bytes()
+    _create_corrupt_file(corrupt_backup)
+
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(corrupt_backup, db_path)
+
+    assert exc_info.value.code == "CORRUPT"
+    assert db_path.read_bytes() == original_bytes
+    assert _list_workspace_ids(db_path) == ["ws-keep"]
+    temp_files = [p for p in db_path.parent.iterdir() if p.name.endswith(".tmp")]
+    assert temp_files == []
+
+
+@pytest.mark.parametrize(
+    ("candidate_version", "expected_code"),
+    [
+        (0, "MIGRATION_REQUIRED"),
+        (CURRENT_SCHEMA_VERSION + 1, "UNSUPPORTED_SCHEMA"),
+    ],
+)
+def test_restore_db_rejects_incompatible_schema_backup(
+    tmp_path: Path,
+    candidate_version: int,
+    expected_code: str,
+) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    candidate_backup = tmp_path / "backups" / f"v{candidate_version}.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-keep")
+    _create_db_with_version(candidate_backup, candidate_version)
+
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(candidate_backup, db_path)
+
+    assert exc_info.value.code == expected_code
+    assert _list_workspace_ids(db_path) == ["ws-keep"]
+
+
+def test_restore_db_rejects_directory_as_backup_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_dir = tmp_path / "backups" / "dir.sqlite3"
+    backup_dir.mkdir(parents=True)
+
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(backup_dir, db_path)
+
+    assert exc_info.value.code == "MISSING_OR_LOCKED"
+    assert not db_path.exists()
+
+
+def test_restore_db_removes_stale_wal_and_shm_sidecars(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-restored")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-stale")
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    wal_path.write_bytes(b"stale-wal-bytes")
+    shm_path.write_bytes(b"stale-shm-bytes")
+
+    version = restore_db(backup_path, db_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert not wal_path.exists()
+    assert not shm_path.exists()
+    assert _list_workspace_ids(db_path) == ["ws-restored"]
+
+
+def test_restore_db_succeeds_over_corrupt_live_db_with_forensic_copy(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-good")
+    backup_db(db_path, backup_path)
+
+    corrupt_bytes = _create_corrupt_file(db_path)
+    wal_path = Path(f"{db_path}-wal")
+    wal_path.write_bytes(b"stale-corrupt-wal")
+
+    version = restore_db(backup_path, db_path, pre_restore_backup_dir=pre_restore_dir)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert inspect_db_health(db_path).ok is True
+    assert _list_workspace_ids(db_path) == ["ws-good"]
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    forensic_copies = list(pre_restore_dir.glob("*-pre-restore-corrupt-*.sqlite3"))
+    assert len(forensic_copies) == 1
+    assert forensic_copies[0].read_bytes() == corrupt_bytes
+    if os.name == "posix":
+        assert stat.S_IMODE(forensic_copies[0].stat().st_mode) == 0o600
+
+
+def test_restore_db_self_restore_preserves_data(tmp_path: Path) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-self")
+
+    version = restore_db(db_path, db_path)
+
+    assert version == CURRENT_SCHEMA_VERSION
+    assert inspect_db_health(db_path).ok is True
+    assert _list_workspace_ids(db_path) == ["ws-self"]
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_restore_db_fails_closed_on_locked_live_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "live" / "lms.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    pre_restore_dir = tmp_path / "pre_restore"
+    provision_db(db_path)
+    _insert_workspace(db_path, "ws-snapshot")
+    backup_db(db_path, backup_path)
+
+    _insert_workspace(db_path, "ws-live")
+    original_bytes = db_path.read_bytes()
+
+    def _raise_busy(_source: Path, _dest: Path) -> Path:
+        err = sqlite3.OperationalError("database is locked")
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    monkeypatch.setattr("live_quiz.store.admin.backup_db", _raise_busy)
+
+    # Why: A locked/busy live DB during pre-restore backup is contention
+    # (MISSING_OR_LOCKED), not corruption; restore_db must fail closed without
+    # writing a forensic copy or overwriting db_path.
+    with pytest.raises(DbHealthError) as exc_info:
+        restore_db(backup_path, db_path, pre_restore_backup_dir=pre_restore_dir)
+    assert exc_info.value.code == "MISSING_OR_LOCKED"
+
+    assert list(pre_restore_dir.glob("*-pre-restore-corrupt-*.sqlite3")) == []
+    assert db_path.read_bytes() == original_bytes
+    assert _list_workspace_ids(db_path) == ["ws-live", "ws-snapshot"]
+    assert [p for p in db_path.parent.iterdir() if p.name.endswith(".tmp")] == []

@@ -34,6 +34,7 @@ Issues = "https://github.com/kiskaadee/live-quiz/issues"
 
 [project.scripts]
 lmsd = "live_quiz.daemon:main"
+lmsd-admin = "live_quiz.admin_cli:main"
 learningctl = "live_quiz.cli:main"
 
 [dependency-groups]
