@@ -1,0 +1,14 @@
+[Unit]
+Description=Scheduled verified SQLite backup for live-quiz lmsd
+
+[Service]
+Type=oneshot
+User=lmsd
+Group=lmsd
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/live-quiz
+ExecStart=/bin/sh -c 'lmsd-admin backup --db-path /var/lib/live-quiz/lms.sqlite3 --dest /var/lib/live-quiz/backups/lms-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).sqlite3 --keep 14'

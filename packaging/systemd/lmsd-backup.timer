@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily scheduled SQLite backup timer for live-quiz lmsd
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+Unit=lmsd-backup.service
+
+[Install]
+WantedBy=timers.target

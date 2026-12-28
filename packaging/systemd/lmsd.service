@@ -1,0 +1,24 @@
+[Unit]
+Description=live-quiz local LMS daemon (lmsd)
+Requires=lmsd.socket
+After=lmsd.socket
+
+[Service]
+Type=simple
+User=lmsd
+Group=lmsd
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+StateDirectory=live-quiz
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/live-quiz /run/live-quiz
+ExecStart=/usr/bin/env lmsd --db-path /var/lib/live-quiz/lms.sqlite3 --socket-path /run/live-quiz/lmsd.sock --http-host 127.0.0.1 --http-port 8765 --idle-timeout-s 300
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
