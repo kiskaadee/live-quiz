@@ -6,23 +6,27 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import math
+import os
 import signal
 import socket
 import sqlite3
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import uvicorn
 
 from live_quiz.http import create_app
 from live_quiz.ipc import IpcDomainError, IpcServer
+from live_quiz.ipc.protocol import IpcRequest
 from live_quiz.schemas.cli_contracts import CliErrorCode, exit_code_for_error
 from live_quiz.services.core import CoreService
 from live_quiz.services.session import SessionService
+from live_quiz.store import queries
 from live_quiz.store.health import DbHealthError, open_verified_connection
 from live_quiz.store.reconcile import reconcile_startup_attempts
 
@@ -39,6 +43,7 @@ class DaemonConfig:
     http_host: str = "127.0.0.1"
     http_port: int = 0
     checkpoint_interval_ms: int = 1000
+    idle_timeout_s: float = 0.0
 
     def __post_init__(self) -> None:
         # Why: Enforce loopback-only binding and sane numeric bounds before touching
@@ -57,6 +62,25 @@ class DaemonConfig:
                 "checkpoint_interval_ms must be greater than 0, "
                 f"got {self.checkpoint_interval_ms!r}"
             )
+        if not math.isfinite(self.idle_timeout_s) or self.idle_timeout_s < 0.0:
+            raise ValueError(
+                "idle_timeout_s must be a non-negative finite number, "
+                f"got {self.idle_timeout_s!r}"
+            )
+
+
+def detect_systemd_socket(
+    *,
+    env: Mapping[str, str] | None = None,
+    fd_factory: Callable[[int], socket.socket] | None = None,
+) -> socket.socket | None:
+    """Return the systemd-activated AF_UNIX listening socket (fd 3) when active."""
+    source_env = os.environ if env is None else env
+    if source_env.get("LISTEN_PID") != str(os.getpid()) or source_env.get("LISTEN_FDS") != "1":
+        return None
+    if fd_factory is not None:
+        return fd_factory(3)
+    return socket.socket(fileno=3)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -95,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=1000,
         help="Active-attempt timer checkpoint interval in milliseconds (> 0).",
     )
+    parser.add_argument(
+        "--idle-timeout-s",
+        type=float,
+        default=0.0,
+        help="Seconds of inactivity with no active attempt before exiting (0 disables).",
+    )
     return parser
 
 
@@ -115,6 +145,31 @@ async def _checkpoint_loop(
                     "Transient SQLite error during checkpoint; will retry: %s",
                     exc,
                 )
+        except asyncio.CancelledError:
+            break
+
+
+async def _idle_exit_loop(
+    conn: sqlite3.Connection,
+    idle_timeout_s: float,
+    get_last_activity: Callable[[], float],
+    touch_activity: Callable[[], None],
+    stop_event: asyncio.Event,
+) -> None:
+    """Set ``stop_event`` after ``idle_timeout_s`` with no active attempt or IPC activity."""
+    poll_interval_s = min(0.05, idle_timeout_s / 4.0)
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_s)
+        except TimeoutError:
+            if queries.get_active_attempt(conn) is not None:
+                # Why: AC-SVC-02 forbids idle exit while an attempt is ACTIVE;
+                # refreshing activity guarantees a full idle window after pause/terminate.
+                touch_activity()
+                continue
+            if time.monotonic() - get_last_activity() >= idle_timeout_s:
+                stop_event.set()
+                break
         except asyncio.CancelledError:
             break
 
@@ -195,6 +250,7 @@ class LmsdDaemon:
         self._http_port: int | None = None
         self._checkpoint_stop: asyncio.Event | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
+        self._last_activity_mono: float = time.monotonic()
 
     @property
     def http_port(self) -> int | None:
@@ -222,7 +278,18 @@ class LmsdDaemon:
                 http_host=self.config.http_host,
                 http_port=self.config.http_port,
             )
-            server = IpcServer(self.config.socket_path, service.dispatch)
+            self._last_activity_mono = time.monotonic()
+
+            def _dispatch_with_activity(request: IpcRequest) -> dict[str, Any]:
+                self._last_activity_mono = time.monotonic()
+                return service.dispatch(request)
+
+            systemd_sock = detect_systemd_socket()
+            server = IpcServer(
+                self.config.socket_path,
+                _dispatch_with_activity,
+                listening_socket=systemd_sock,
+            )
             await server.start()
             started_server = server
 
@@ -341,9 +408,31 @@ class LmsdDaemon:
                     loop.add_signal_handler(sig, event.set)
                     installed_signals.append(sig)
 
+        idle_exit_task: asyncio.Task[None] | None = None
+        if self.config.idle_timeout_s > 0 and self._conn is not None:
+            self._last_activity_mono = time.monotonic()
+
+            def _touch_activity() -> None:
+                self._last_activity_mono = time.monotonic()
+
+            idle_exit_task = asyncio.create_task(
+                _idle_exit_loop(
+                    self._conn,
+                    self.config.idle_timeout_s,
+                    lambda: self._last_activity_mono,
+                    _touch_activity,
+                    event,
+                )
+            )
+
         try:
             await event.wait()
         finally:
+            if idle_exit_task is not None:
+                if not idle_exit_task.done():
+                    idle_exit_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await idle_exit_task
             for sig in installed_signals:
                 with contextlib.suppress(NotImplementedError):
                     loop.remove_signal_handler(sig)
@@ -365,6 +454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             http_host=args.http_host,
             http_port=args.http_port,
             checkpoint_interval_ms=args.checkpoint_interval_ms,
+            idle_timeout_s=args.idle_timeout_s,
         )
     except ValueError as exc:
         print(f"lmsd: {exc}", file=sys.stderr)

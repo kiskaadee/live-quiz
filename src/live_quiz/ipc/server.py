@@ -133,6 +133,7 @@ class IpcServer:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         io_timeout: float = 10.0,
         max_concurrent_connections: int = 32,
+        listening_socket: socket.socket | None = None,
     ) -> None:
         if not math.isfinite(io_timeout) or io_timeout <= 0:
             raise ValueError("io_timeout must be a positive finite number")
@@ -144,15 +145,42 @@ class IpcServer:
         self._max_frame_bytes = max_frame_bytes
         self._io_timeout = io_timeout
         self._semaphore = asyncio.Semaphore(max_concurrent_connections)
+        self._listening_socket = listening_socket
+        self._owns_socket_file = listening_socket is None
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
         """Create the private (0o700) parent dir, bind the Unix socket, and enforce permissions.
 
-        The parent directory must remain owner-only (0o700) on POSIX. Binding happens
-        synchronously under umask 0o177 (with zero await points while umask is mutated)
-        before handing the bound socket to asyncio and applying os.chmod().
+        When ``listening_socket`` is supplied (for example via systemd socket activation),
+        it is adopted directly without touching the parent directory, unlinking stale
+        files, or modifying socket permissions.
         """
+        if self._listening_socket is not None:
+            sock = self._listening_socket
+            try:
+                sock.setblocking(False)
+                if sys.version_info >= (3, 13):
+                    # Why: Python 3.13+ unlinks AF_UNIX server sockets on close by default;
+                    # disable that for externally managed (e.g., systemd) sockets.
+                    self._server = await asyncio.start_unix_server(
+                        self._handle_client,
+                        sock=sock,
+                        cleanup_socket=False,
+                    )
+                else:
+                    self._server = await asyncio.start_unix_server(
+                        self._handle_client,
+                        sock=sock,
+                    )
+            except BaseException:
+                if self._server is not None:
+                    await self.stop()
+                else:
+                    sock.close()
+                raise
+            return
+
         _ensure_private_parent(self.socket_path.parent)
         _remove_stale_socket(self.socket_path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -187,13 +215,14 @@ class IpcServer:
             raise
 
     async def stop(self) -> None:
-        """Close the listening server and remove the Unix socket file."""
+        """Close the listening server and remove the Unix socket file if owned."""
         if self._server is not None:
             server = self._server
             self._server = None
             server.close()
             await server.wait_closed()
-        self.socket_path.unlink(missing_ok=True)
+        if self._owns_socket_file:
+            self.socket_path.unlink(missing_ok=True)
 
     def _encode_response(self, response: IpcResponse) -> bytes:
         """Serialize and frame a response, returning a bounded error frame if oversized."""
