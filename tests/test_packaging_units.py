@@ -10,6 +10,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SYSTEMD_DIR = REPO_ROOT / "packaging" / "systemd"
+RUNBOOK_PATH = REPO_ROOT / "packaging" / "README.md"
 
 LMSD_SOCKET = SYSTEMD_DIR / "lmsd.socket"
 LMSD_SERVICE = SYSTEMD_DIR / "lmsd.service"
@@ -178,3 +179,94 @@ def test_cross_unit_paths_and_thresholds_align() -> None:
     )
     assert float(_extract_flag_value(service_tokens, "--idle-timeout-s")) > 0
     assert int(_extract_flag_value(backup_tokens, "--keep")) >= 1
+
+
+def _read_runbook() -> str:
+    assert RUNBOOK_PATH.is_file(), f"Missing operator runbook: {RUNBOOK_PATH}"
+    return RUNBOOK_PATH.read_text(encoding="utf-8")
+
+
+class TestOperatorRunbook:
+    """Invariants keeping packaging/README.md aligned with systemd units and CLI contracts."""
+
+    def test_runbook_exists(self) -> None:
+        text = _read_runbook()
+        assert text.strip(), f"Operator runbook must not be empty: {RUNBOOK_PATH}"
+
+    def test_runbook_matches_systemd_unit_directives(self) -> None:
+        text = _read_runbook()
+        socket_unit = _parse_unit(LMSD_SOCKET)
+        service_unit = _parse_unit(LMSD_SERVICE)
+        backup_unit = _parse_unit(BACKUP_SERVICE)
+        timer_unit = _parse_unit(BACKUP_TIMER)
+
+        service_tokens = shlex.split(service_unit.get("Service", "ExecStart").strip())
+        backup_tokens = _backup_command_tokens(backup_unit.get("Service", "ExecStart").strip())
+
+        # Why: values are parsed dynamically from the unit templates so later edits cannot drift
+        # silently out of sync with packaging/README.md.
+        expected_entries = {
+            "lmsd.socket unit filename": LMSD_SOCKET.name,
+            "lmsd.service unit filename": LMSD_SERVICE.name,
+            "lmsd-backup.service unit filename": BACKUP_SERVICE.name,
+            "lmsd-backup.timer unit filename": BACKUP_TIMER.name,
+            "ListenStream": socket_unit.get("Socket", "ListenStream").strip(),
+            "SocketGroup": socket_unit.get("Socket", "SocketGroup").strip(),
+            "SocketMode": socket_unit.get("Socket", "SocketMode").strip(),
+            "User": service_unit.get("Service", "User").strip(),
+            "--db-path": _extract_flag_value(service_tokens, "--db-path"),
+            "--http-port": _extract_flag_value(service_tokens, "--http-port"),
+            "--idle-timeout-s": _extract_flag_value(service_tokens, "--idle-timeout-s"),
+            "--keep": _extract_flag_value(backup_tokens, "--keep"),
+            "OnCalendar": timer_unit.get("Timer", "OnCalendar").strip(),
+        }
+        missing = [
+            f"{label}={value!r}" for label, value in expected_entries.items() if value not in text
+        ]
+        assert not missing, f"packaging/README.md is missing live unit directives: {missing}"
+
+    def test_runbook_covers_lmsd_admin_commands_and_flags(self) -> None:
+        text = _read_runbook()
+        required_tokens = (
+            "provision",
+            "health",
+            "migrate",
+            "backup",
+            "restore",
+            "--db-path",
+            "--backup-dir",
+            "--dest",
+            "--keep",
+            "--backup-path",
+            "--pre-restore-backup-dir",
+            "--json",
+        )
+        missing = [token for token in required_tokens if token not in text]
+        assert not missing, f"packaging/README.md is missing lmsd-admin tokens: {missing}"
+
+    def test_runbook_covers_client_socket_nixos_and_offhost_sync(self) -> None:
+        text = _read_runbook()
+        required_tokens = (
+            "LIVE_QUIZ_SOCKET_PATH",
+            "--socket-path",
+            "NixOS",
+            "ExecStart=",
+            "age",
+            "restic",
+        )
+        missing = [token for token in required_tokens if token not in text]
+        assert not missing, f"packaging/README.md is missing operator integration tokens: {missing}"
+
+    def test_runbook_preserves_security_boundaries(self) -> None:
+        text = _read_runbook()
+        missing_modes = [mode for mode in ("0600", "0700") if mode not in text]
+        assert not missing_modes, (
+            f"packaging/README.md must document strict modes {missing_modes}"
+        )
+
+        # Why: the runbook states enforced modes (0600/0700/0660) directly without citing unsafe
+        # commands, so any occurrence of these snippets signals a security regression.
+        forbidden_snippets = ("User=root", "chmod 644", "chmod 666", "chmod 777")
+        lowered = text.lower()
+        found = [snippet for snippet in forbidden_snippets if snippet.lower() in lowered]
+        assert not found, f"packaging/README.md contains unsafe recommendations: {found}"
