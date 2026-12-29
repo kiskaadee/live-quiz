@@ -48,6 +48,7 @@ src/live_quiz/
   services/         # Core daemon services (workspaces, catalog, observe, assessment, session, evaluation, interaction, mastery, export)
   store/            # Unified SQLite store, queries, migrations, health checks, reconcile, verified backups, restore, and prune_backups retention
 packaging/
+  README.md         # Linux/NixOS host install guide and operator runbook
   systemd/          # Hardened systemd socket, service, and daily backup timer templates
 web/                # Offline Vite + React + TypeScript quiz SPA (builds into src/live_quiz/web/dist/)
 schemas/            # Exported JSON Schemas (assessment contracts + schemas/cli/)
@@ -87,6 +88,7 @@ uv run pyright
 - [Acceptance Criteria Framework](docs/acceptance-framework.md)
 - [CLI Contract (`learningctl`)](docs/learningctl.md)
 - [Exported JSON Schemas](schemas/)
+- [Host Deployment & Operator Runbook](packaging/README.md)
 - [Milestones & Roadmap (GitHub)](https://github.com/kiskaadee/live-quiz/milestones)
 - [Engineering & Tracking Contract](AGENTS.md)
 

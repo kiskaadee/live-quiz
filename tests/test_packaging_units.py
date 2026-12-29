@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import re
 import shlex
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SYSTEMD_DIR = REPO_ROOT / "packaging" / "systemd"
+RUNBOOK_PATH = REPO_ROOT / "packaging" / "README.md"
 
 LMSD_SOCKET = SYSTEMD_DIR / "lmsd.socket"
 LMSD_SERVICE = SYSTEMD_DIR / "lmsd.service"
@@ -178,3 +180,210 @@ def test_cross_unit_paths_and_thresholds_align() -> None:
     )
     assert float(_extract_flag_value(service_tokens, "--idle-timeout-s")) > 0
     assert int(_extract_flag_value(backup_tokens, "--keep")) >= 1
+
+
+def _read_runbook() -> str:
+    assert RUNBOOK_PATH.is_file(), f"Missing operator runbook: {RUNBOOK_PATH}"
+    return RUNBOOK_PATH.read_text(encoding="utf-8")
+
+
+class TestOperatorRunbook:
+    """Invariants keeping packaging/README.md aligned with systemd units and CLI contracts."""
+
+    def test_runbook_exists(self) -> None:
+        text = _read_runbook()
+        assert text.strip(), f"Operator runbook must not be empty: {RUNBOOK_PATH}"
+
+    def test_runbook_matches_systemd_unit_directives(self) -> None:
+        text = _read_runbook()
+        socket_unit = _parse_unit(LMSD_SOCKET)
+        service_unit = _parse_unit(LMSD_SERVICE)
+        backup_unit = _parse_unit(BACKUP_SERVICE)
+        timer_unit = _parse_unit(BACKUP_TIMER)
+
+        service_tokens = shlex.split(service_unit.get("Service", "ExecStart").strip())
+        backup_tokens = _backup_command_tokens(backup_unit.get("Service", "ExecStart").strip())
+
+        # Why: values are bound to their live directive keys/flags from the unit templates rather
+        # than bare substrings so unrelated occurrences cannot mask drift in packaging/README.md.
+        unit_filenames = (
+            LMSD_SOCKET.name,
+            LMSD_SERVICE.name,
+            BACKUP_SERVICE.name,
+            BACKUP_TIMER.name,
+        )
+        missing: list[str] = [
+            f"unit {name}"
+            for name in unit_filenames
+            if not re.search(rf"\b{re.escape(name)}\b", text)
+        ]
+
+        expected_directives = {
+            "ListenStream": socket_unit.get("Socket", "ListenStream").strip(),
+            "SocketUser": socket_unit.get("Socket", "SocketUser").strip(),
+            "SocketGroup": socket_unit.get("Socket", "SocketGroup").strip(),
+            "SocketMode": socket_unit.get("Socket", "SocketMode").strip(),
+            "User": service_unit.get("Service", "User").strip(),
+            "Group": service_unit.get("Service", "Group").strip(),
+            "UMask": service_unit.get("Service", "UMask").strip(),
+            "StateDirectoryMode": service_unit.get("Service", "StateDirectoryMode").strip(),
+            "OnCalendar": timer_unit.get("Timer", "OnCalendar").strip(),
+        }
+        for key, val in expected_directives.items():
+            pattern = rf"\b{re.escape(key)}\s*=\s*(?P<q>['\"]?){re.escape(val)}(?P=q)(?=\s|$|[;`])"
+            if not re.search(pattern, text):
+                missing.append(f"{key}={val!r}")
+
+        expected_flags = {
+            "--db-path": _extract_flag_value(service_tokens, "--db-path"),
+            "--socket-path": _extract_flag_value(service_tokens, "--socket-path"),
+            "--http-host": _extract_flag_value(service_tokens, "--http-host"),
+            "--http-port": _extract_flag_value(service_tokens, "--http-port"),
+            "--idle-timeout-s": _extract_flag_value(service_tokens, "--idle-timeout-s"),
+            "--keep": _extract_flag_value(backup_tokens, "--keep"),
+        }
+        for flag, val in expected_flags.items():
+            pattern = rf"(?<!\w){re.escape(flag)}\s+{re.escape(val)}(?=\s|$|['\"`;])"
+            if not re.search(pattern, text):
+                missing.append(f"{flag} {val}")
+
+        assert not missing, f"packaging/README.md is missing live unit directives: {missing}"
+
+    def test_runbook_documents_lmsd_admin_commands(self) -> None:
+        text = _read_runbook()
+        commands = ("provision", "health", "migrate", "backup", "restore")
+        missing = [
+            f"lmsd-admin {cmd}"
+            for cmd in commands
+            if not re.search(rf"\blmsd-admin\s+{cmd}\b", text)
+        ]
+        assert not missing, f"packaging/README.md is missing lmsd-admin commands: {missing}"
+
+    def test_runbook_documents_lmsd_admin_flags(self) -> None:
+        text = _read_runbook()
+        flags = (
+            "--db-path",
+            "--backup-dir",
+            "--dest",
+            "--keep",
+            "--backup-path",
+            "--pre-restore-backup-dir",
+            "--json",
+        )
+        missing = [
+            flag
+            for flag in flags
+            if not re.search(rf"(?<!\w){re.escape(flag)}(?=[\s=`\"']|$)", text)
+        ]
+        assert not missing, f"packaging/README.md is missing lmsd-admin flags: {missing}"
+
+    def test_runbook_documents_client_socket_override(self) -> None:
+        text = _read_runbook()
+        required = (
+            "LIVE_QUIZ_SOCKET_PATH=/run/live-quiz/lmsd.sock",
+            "--socket-path /run/live-quiz/lmsd.sock",
+        )
+        missing = [
+            entry
+            for entry in required
+            if not re.search(rf"{re.escape(entry)}(?=\s|$|['\"`;])", text)
+        ]
+        assert not missing, (
+            f"packaging/README.md is missing client socket override guidance: {missing}"
+        )
+
+    def test_runbook_documents_nixos_deployment(self) -> None:
+        text = _read_runbook()
+        required_patterns = (
+            (r"\bNixOS\b", "NixOS"),
+            (r"ExecStart=", "ExecStart="),
+            (r"\bcreateHome\s*=\s*true\b", "createHome = true"),
+            (r'\bhomeMode\s*=\s*"700"', 'homeMode = "700"'),
+        )
+        missing = [
+            label for pattern, label in required_patterns if not re.search(pattern, text)
+        ]
+        assert not missing, f"packaging/README.md is missing NixOS deployment entries: {missing}"
+
+    def test_runbook_documents_offhost_encrypted_sync(self) -> None:
+        text = _read_runbook()
+        required_patterns = (
+            (r"\bage\s+-r\b", "age -r"),
+            (r"\brestic\s+backup\b", "restic backup"),
+            (
+                re.escape("--preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE"),
+                "--preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE",
+            ),
+        )
+        missing = [
+            label for pattern, label in required_patterns if not re.search(pattern, text)
+        ]
+        assert not missing, (
+            f"packaging/README.md is missing off-host encrypted sync guidance: {missing}"
+        )
+
+    def test_runbook_documents_strict_file_modes(self) -> None:
+        lines = _read_runbook().splitlines()
+        # Why: require path and mode on the same line so a strict mode mentioned for one path
+        # cannot satisfy the expectation for a different path.
+        expectations = (
+            (r"\blms\.sqlite3\b", r"\b0600\b", "lms.sqlite3 -> 0600"),
+            (r"/var/lib/live-quiz/?(?=[\s`\"'|]|$)", r"\b0700\b", "/var/lib/live-quiz -> 0700"),
+            (
+                r"/var/lib/live-quiz/backups/(?=[\s`\"'|]|$)",
+                r"\b0700\b",
+                "/var/lib/live-quiz/backups/ -> 0700",
+            ),
+            (
+                r"/var/lib/live-quiz/backups/\*\.sqlite3(?=['\"`\s|]|$)",
+                r"\b0600\b",
+                "/var/lib/live-quiz/backups/*.sqlite3 -> 0600",
+            ),
+            (r"\blmsd\.sock\b", r"\b0660\b", "lmsd.sock -> 0660"),
+        )
+        missing = [
+            label
+            for path_pat, mode_pat, label in expectations
+            if not any(re.search(path_pat, line) and re.search(mode_pat, line) for line in lines)
+        ]
+        assert not missing, (
+            f"packaging/README.md is missing same-line strict path/mode pairs: {missing}"
+        )
+
+    def test_runbook_omits_unsafe_privilege_recommendations(self) -> None:
+        text = _read_runbook()
+        # Why: the runbook states enforced modes directly without citing unsafe commands, so any
+        # case-insensitive match signals a privilege or permission regression.
+        term = r"(?=['\"\s;`),]|$)"
+        forbidden_patterns = (
+            (r"\b(?:user|group)\s*=\s*['\"]?(?:root|0)['\"]?\b", "User/Group=root or 0"),
+            (
+                rf"\bchmod(?:\s+--?[A-Za-z-]+)*\s+['\"]?"
+                rf"(?:0*[0-7]?[0-7][1-7][0-7]|0*[0-7]?[0-7]{{2}}[1-7]|0*[1-7][1-7]"
+                rf"|(?:[ugoa]*[=+-][rwxXst]+,)*[ugo]*[ago][+=][rwxXst]+"
+                rf"|(?:[ugoa]*[=+-][rwxXst]+,)*\+[rwxXst]+){term}",
+                "permissive chmod",
+            ),
+            (
+                rf"\bumask(?:\s*=\s*|\s+)['\"]?(?!0*[0-7]?77{term})[0-7]{{1,4}}{term}",
+                "permissive umask/UMask",
+            ),
+            (
+                rf"\bsocketmode\s*=\s*['\"]?(?!0*(?:660|600){term})[0-7]{{3,4}}{term}",
+                "permissive SocketMode",
+            ),
+            (
+                rf"\bstatedirectorymode\s*=\s*['\"]?(?!0*700{term})[0-7]{{3,4}}{term}",
+                "permissive StateDirectoryMode",
+            ),
+            (
+                rf"--http-host[\s=]+['\"]?(?:0\.0\.0\.0|::|\[::\]){term}",
+                "non-loopback --http-host",
+            ),
+        )
+        found = [
+            label
+            for pattern, label in forbidden_patterns
+            if re.search(pattern, text, flags=re.IGNORECASE)
+        ]
+        assert not found, f"packaging/README.md contains unsafe recommendations: {found}"
