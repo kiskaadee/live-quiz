@@ -19,8 +19,9 @@ Enforced filesystem paths and modes:
 | :--- | :--- | :--- | :--- |
 | `/var/lib/live-quiz` | `lmsd:lmsd` | `0700` | Private state directory (`StateDirectory=live-quiz`, `StateDirectoryMode=0700`) |
 | `/var/lib/live-quiz/lms.sqlite3` | `lmsd:lmsd` | `0600` | Unified SQLite database (WAL mode, `PRAGMA foreign_keys = ON`; `-wal`/`-shm` sidecars also `0600`) |
-| `/var/lib/live-quiz/backups/` | `lmsd:lmsd` | `0700` | Local backup directory created on demand by `lmsd-admin` |
+| `/var/lib/live-quiz/backups/` | `lmsd:lmsd` | `0700` | Local daily backup directory created on demand by `lmsd-admin` |
 | `/var/lib/live-quiz/backups/*.sqlite3` | `lmsd:lmsd` | `0600` | Verified single-file SQLite backups (`journal_mode = DELETE`) |
+| `/var/lib/live-quiz/backups/pre-change/` | `lmsd:lmsd` | `0700` | Pre-migration, pre-restore safety, and forensic copies isolated from daily `--keep 14` pruning |
 | `/run/live-quiz` | `root:root` / systemd | `0755` | Runtime directory (`RuntimeDirectory=live-quiz`, `RuntimeDirectoryMode=0755`) |
 | `/run/live-quiz/lmsd.sock` | `lmsd:live-quiz` | `0660` | Private AF_UNIX IPC socket (`SocketUser=lmsd`, `SocketGroup=live-quiz`, `SocketMode=0660`) |
 
@@ -43,9 +44,10 @@ Install into a dedicated virtual environment (for example `/opt/live-quiz/.venv`
 ```bash
 sudo install -d -m 0755 /opt/live-quiz
 sudo python3 -m venv /opt/live-quiz/.venv
-sudo /opt/live-quiz/.venv/bin/pip install --no-deps dist/live_quiz-*.whl
-# Or install with resolved dependencies from your wheelhouse/index:
+# Install with resolved runtime dependencies (fastapi, pydantic, uvicorn):
 sudo /opt/live-quiz/.venv/bin/pip install dist/live_quiz-*.whl
+# Secondary option: use --no-deps only when runtime dependencies are already installed:
+# sudo /opt/live-quiz/.venv/bin/pip install --no-deps dist/live_quiz-*.whl
 ```
 
 Confirm all three console scripts exist in the environment:
@@ -69,7 +71,7 @@ sudo groupadd --system live-quiz
 sudo install -d -o lmsd -g lmsd -m 0700 /var/lib/live-quiz
 ```
 
-Provision the SQLite database as `lmsd`. `provision` is idempotent: when `/var/lib/live-quiz/lms.sqlite3` does not exist it creates missing parent directories with mode `0700`, creates the database file with mode `0600`, and applies initial migrations; on an existing healthy or `MIGRATION_REQUIRED` database it enforces `0600` (and fails closed on `CORRUPT`, `UNSUPPORTED_SCHEMA`, or `MISSING_OR_LOCKED`):
+Provision the SQLite database as `lmsd`. `provision` is idempotent: when `/var/lib/live-quiz/lms.sqlite3` does not exist it creates missing parent directories with mode `0700`, creates the database file with mode `0600`, and applies initial migrations. On an existing healthy database it enforces `0600`; on an existing `MIGRATION_REQUIRED` database it enforces `0600` **and applies pending migrations in place without creating a pre-migration backup** (for upgrading existing deployments, use `lmsd-admin migrate --backup-dir` instead). It fails closed on `CORRUPT`, `UNSUPPORTED_SCHEMA`, or `MISSING_OR_LOCKED`:
 
 ```bash
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin provision \
@@ -180,6 +182,8 @@ On NixOS, declare the system user, client group, and systemd units declaratively
     isSystemUser = true;
     group = "lmsd";
     home = "/var/lib/live-quiz";
+    createHome = true;
+    homeMode = "700";
   };
 
   systemd.sockets.lmsd = {
@@ -231,8 +235,10 @@ On NixOS, declare the system user, client group, and systemd units declaratively
       ProtectSystem = "strict";
       ProtectHome = true;
       PrivateTmp = true;
+      StateDirectory = "live-quiz";
+      StateDirectoryMode = "0700";
       ReadWritePaths = [ "/var/lib/live-quiz" ];
-      ExecStart = "/bin/sh -c '${liveQuizPkg}/bin/lmsd-admin backup --db-path /var/lib/live-quiz/lms.sqlite3 --dest /var/lib/live-quiz/backups/lms-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).sqlite3 --keep 14'";
+      ExecStart = "${pkgs.runtimeShell} -c '${liveQuizPkg}/bin/lmsd-admin backup --db-path /var/lib/live-quiz/lms.sqlite3 --dest /var/lib/live-quiz/backups/lms-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).sqlite3 --keep 14'";
     };
   };
 
@@ -248,6 +254,8 @@ On NixOS, declare the system user, client group, and systemd units declaratively
   };
 }
 ```
+
+If you prefer not to set `createHome = true;` and `homeMode = "700";`, declare `systemd.tmpfiles.rules = [ "d /var/lib/live-quiz 0700 lmsd lmsd -" ];` instead so `/var/lib/live-quiz` exists before first-boot `lmsd-admin provision` or `lmsd-backup.timer` runs. Setting `StateDirectory = "live-quiz";` and `StateDirectoryMode = "0700";` on `systemd.services.lmsd-backup` also prevents `226/NAMESPACE` failures if `lmsd-backup.service` starts before `lmsd.service`.
 
 If you reuse the raw unit files from `packaging/systemd/` instead of translating them to NixOS module options, apply `ExecStart=` overrides via drop-ins using `${liveQuizPkg}/bin/lmsd` and `${liveQuizPkg}/bin/lmsd-admin`. Remember to run `lmsd-admin provision --db-path /var/lib/live-quiz/lms.sqlite3` as `lmsd` on first boot (or via a guarded activation/pre-start step).
 
@@ -295,47 +303,53 @@ Notes:
 
 - `backup` opens the live database read-only, copies it via SQLite's online `backup()` API, runs `PRAGMA quick_check`, converts the staged artifact to `DELETE` journal mode (single self-contained file), fsyncs, atomically promotes it, and enforces mode `0600`.
 - `backup` allows `MIGRATION_REQUIRED` databases so pre-upgrade backups succeed; it rejects `NOT_PROVISIONED`, `MISSING_OR_LOCKED`, `CORRUPT`, and `UNSUPPORTED_SCHEMA`.
-- `--keep` must be `>= 1`. `prune_backups()` explicitly excludes the live `--db-path`, skips dotfiles and symlinks, and only considers regular files matching the destination suffix (`.sqlite3` by default).
+- `--keep` must be `>= 1`. `prune_backups()` explicitly excludes the live `--db-path`, skips dotfiles and symlinks, and only considers regular files matching the destination suffix (`.sqlite3` by default) directly inside the destination directory.
+
+> **Warning:** `prune_backups()` counts every `*.sqlite3` file directly inside `/var/lib/live-quiz/backups/`. Storing pre-migration (`*-pre-v*.sqlite3`), pre-restore safety (`*-pre-restore-*.sqlite3`), or corrupt forensic (`*-pre-restore-corrupt-*.sqlite3`) artifacts directly in `/var/lib/live-quiz/backups/` causes daily `--keep 14` retention to evict them. Always write those artifacts to a separate subdirectory such as `/var/lib/live-quiz/backups/pre-change`.
 
 ### Schema Migrations
 
-Pause socket activation briefly during maintenance so client requests do not restart `lmsd` mid-migration:
+Pause socket activation and the backup timer during maintenance so client requests or scheduled backups do not run mid-migration. If a backup is already running, wait until `systemctl is-active lmsd-backup.service` reports inactive before proceeding:
 
 ```bash
-sudo systemctl stop lmsd.socket lmsd.service
+sudo systemctl stop lmsd.socket lmsd.service lmsd-backup.timer
+# Wait/check if a backup run is already active:
+systemctl is-active lmsd-backup.service || true
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin migrate \
   --db-path /var/lib/live-quiz/lms.sqlite3 \
-  --backup-dir /var/lib/live-quiz/backups \
+  --backup-dir /var/lib/live-quiz/backups/pre-change \
   --json
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin health \
   --db-path /var/lib/live-quiz/lms.sqlite3 \
   --json
 
-sudo systemctl start lmsd.socket
+sudo systemctl start lmsd.socket lmsd-backup.timer
 ```
 
-When a migration is needed and `--backup-dir` is supplied, `migrate` creates a verified pre-migration backup named `<stem>-pre-v<version>-<timestamp>.sqlite3` before applying schema updates. If the schema is already current, `migrate` skips creating a redundant backup while still enforcing `0600` on the database and WAL sidecars.
+When a migration is needed and `--backup-dir` is supplied, `migrate` creates a verified pre-migration backup named `<stem>-pre-v<target-version>-<timestamp>.sqlite3` (where `<target-version>` is `CURRENT_SCHEMA_VERSION`, e.g., `lms-pre-v1-<timestamp>.sqlite3` when migrating from v0 to v1) before applying schema updates. If the schema is already current, `migrate` skips creating a redundant backup while still enforcing `0600` on the database and WAL sidecars.
 
 ### Verified Atomic Restore
 
-Stop both `lmsd.socket` and `lmsd.service`, then restore from a known-good backup with `--pre-restore-backup-dir` enabled:
+Stop `lmsd.socket`, `lmsd.service`, and `lmsd-backup.timer` (confirming any in-flight `lmsd-backup.service` has finished via `systemctl is-active lmsd-backup.service`), then restore from a known-good backup with `--pre-restore-backup-dir` pointing to `/var/lib/live-quiz/backups/pre-change`:
 
 ```bash
-sudo systemctl stop lmsd.socket lmsd.service
+sudo systemctl stop lmsd.socket lmsd.service lmsd-backup.timer
+# Wait/check if a backup run is already active:
+systemctl is-active lmsd-backup.service || true
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin restore \
   --backup-path /var/lib/live-quiz/backups/<file>.sqlite3 \
   --db-path /var/lib/live-quiz/lms.sqlite3 \
-  --pre-restore-backup-dir /var/lib/live-quiz/backups \
+  --pre-restore-backup-dir /var/lib/live-quiz/backups/pre-change \
   --json
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin health \
   --db-path /var/lib/live-quiz/lms.sqlite3 \
   --json
 
-sudo systemctl start lmsd.socket
+sudo systemctl start lmsd.socket lmsd-backup.timer
 ```
 
 Fail-closed and forensic guarantees of `restore`:
@@ -343,7 +357,7 @@ Fail-closed and forensic guarantees of `restore`:
 - Validates `--backup-path` before creating directories or modifying `--db-path`. Invalid backups fail closed with zero side effects.
 - Stages the restored file inside `db_path.parent` (same filesystem for atomic `os.replace`), checks `PRAGMA quick_check`, converts to `DELETE` journal mode, fsyncs, removes stale `-wal`/`-shm` sidecars, sets mode `0600`, and fsyncs the parent directory.
 - If the live database is locked, busy, or inaccessible during the pre-restore safety backup, `restore` fails closed with `MISSING_OR_LOCKED` (exit `11`) without capturing a raw copy or overwriting the live database.
-- If the live database is corrupt, `restore` preserves a `0600` raw forensic copy (`<stem>-pre-restore-corrupt-<timestamp>.sqlite3` plus any `-wal`/`-shm` sidecars) inside `--pre-restore-backup-dir` before promoting the verified backup.
+- When `--pre-restore-backup-dir` is set and the live database already exists, `restore` saves a `0600` verified pre-restore safety backup named `<stem>-pre-restore-<timestamp>.sqlite3` for a healthy/accessible live database. If the live database is corrupt, `restore` instead preserves a `0600` raw forensic copy (`<stem>-pre-restore-corrupt-<timestamp>.sqlite3` plus any `-wal`/`-shm` sidecars) inside `--pre-restore-backup-dir` before promoting the verified backup.
 
 ## 8. Optional Off-Host Encrypted Backup Sync (`age` / `restic`)
 
@@ -361,6 +375,6 @@ sudo -u lmsd sh -c 'umask 077 && age -r age1<recipient-public-key> \
 ### Snapshot the backup directory with `restic`
 
 ```bash
-# Run as lmsd (or a backup runner with read access) with RESTIC_REPOSITORY and RESTIC_PASSWORD_FILE set
-sudo -u lmsd restic backup /var/lib/live-quiz/backups
+# Run as lmsd (or root) with RESTIC_REPOSITORY and RESTIC_PASSWORD_FILE set; never grant unprivileged users direct read access to /var/lib/live-quiz/backups.
+sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE -u lmsd restic backup /var/lib/live-quiz/backups
 ```
