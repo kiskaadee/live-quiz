@@ -257,7 +257,7 @@ On NixOS, declare the system user, client group, and systemd units declaratively
 
 If you prefer not to set `createHome = true;` and `homeMode = "700";`, declare `systemd.tmpfiles.rules = [ "d /var/lib/live-quiz 0700 lmsd lmsd -" ];` instead so `/var/lib/live-quiz` exists before first-boot `lmsd-admin provision` or `lmsd-backup.timer` runs. Setting `StateDirectory = "live-quiz";` and `StateDirectoryMode = "0700";` on `systemd.services.lmsd-backup` also prevents `226/NAMESPACE` failures if `lmsd-backup.service` starts before `lmsd.service`.
 
-If you reuse the raw unit files from `packaging/systemd/` instead of translating them to NixOS module options, apply `ExecStart=` overrides via drop-ins using `${liveQuizPkg}/bin/lmsd` and `${liveQuizPkg}/bin/lmsd-admin`. Remember to run `lmsd-admin provision --db-path /var/lib/live-quiz/lms.sqlite3` as `lmsd` on first boot (or via a guarded activation/pre-start step).
+If you reuse the raw unit files from `packaging/systemd/` instead of translating them to NixOS module options, apply `ExecStart=` overrides via drop-ins using `${liveQuizPkg}/bin/lmsd` and `${liveQuizPkg}/bin/lmsd-admin`. Because raw `packaging/systemd/lmsd-backup.service` omits `StateDirectory=live-quiz` and `StateDirectoryMode=0700`, either pre-create `/var/lib/live-quiz` (see Section 3) or add those directives in the `lmsd-backup.service` drop-in to avoid `226/NAMESPACE` failures if `lmsd-backup.service` runs first. Remember to run `lmsd-admin provision --db-path /var/lib/live-quiz/lms.sqlite3` as `lmsd` on first boot (or via a guarded activation/pre-start step).
 
 ## 6. Client Setup (`learningctl`)
 
@@ -309,12 +309,12 @@ Notes:
 
 ### Schema Migrations
 
-Pause socket activation and the backup timer during maintenance so client requests or scheduled backups do not run mid-migration. If a backup is already running, wait until `systemctl is-active lmsd-backup.service` reports inactive before proceeding:
+Pause socket activation and the backup timer during maintenance so client requests or scheduled backups do not run mid-migration. Because `lmsd-backup.service` is `Type=oneshot`, an in-flight backup reports `activating` (and a prior failed run reports `failed`); wait until it is no longer `activating` before proceeding:
 
 ```bash
 sudo systemctl stop lmsd.socket lmsd.service lmsd-backup.timer
-# Wait/check if a backup run is already active:
-systemctl is-active lmsd-backup.service || true
+# Wait if a Type=oneshot backup run is currently activating:
+while [ "$(systemctl is-active lmsd-backup.service || true)" = "activating" ]; do sleep 1; done
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin migrate \
   --db-path /var/lib/live-quiz/lms.sqlite3 \
@@ -332,12 +332,12 @@ When a migration is needed and `--backup-dir` is supplied, `migrate` creates a v
 
 ### Verified Atomic Restore
 
-Stop `lmsd.socket`, `lmsd.service`, and `lmsd-backup.timer` (confirming any in-flight `lmsd-backup.service` has finished via `systemctl is-active lmsd-backup.service`), then restore from a known-good backup with `--pre-restore-backup-dir` pointing to `/var/lib/live-quiz/backups/pre-change`:
+Stop `lmsd.socket`, `lmsd.service`, and `lmsd-backup.timer` (waiting if an in-flight `Type=oneshot` `lmsd-backup.service` run reports `activating`; a prior failed run reports `failed`), then restore from a known-good backup with `--pre-restore-backup-dir` pointing to `/var/lib/live-quiz/backups/pre-change`:
 
 ```bash
 sudo systemctl stop lmsd.socket lmsd.service lmsd-backup.timer
-# Wait/check if a backup run is already active:
-systemctl is-active lmsd-backup.service || true
+# Wait if a Type=oneshot backup run is currently activating:
+while [ "$(systemctl is-active lmsd-backup.service || true)" = "activating" ]; do sleep 1; done
 
 sudo -u lmsd /opt/live-quiz/.venv/bin/lmsd-admin restore \
   --backup-path /var/lib/live-quiz/backups/<file>.sqlite3 \
@@ -375,6 +375,6 @@ sudo -u lmsd sh -c 'umask 077 && age -r age1<recipient-public-key> \
 ### Snapshot the backup directory with `restic`
 
 ```bash
-# Run as lmsd (or root) with RESTIC_REPOSITORY and RESTIC_PASSWORD_FILE set; never grant unprivileged users direct read access to /var/lib/live-quiz/backups.
-sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE -u lmsd restic backup /var/lib/live-quiz/backups
+# Run as lmsd (or root) with RESTIC_REPOSITORY and RESTIC_PASSWORD_FILE set (readable by lmsd, e.g. 0400/0600 owned by lmsd); never grant unprivileged users direct read access to /var/lib/live-quiz/backups.
+sudo -H --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE -u lmsd restic backup /var/lib/live-quiz/backups
 ```

@@ -230,7 +230,7 @@ class TestOperatorRunbook:
             "OnCalendar": timer_unit.get("Timer", "OnCalendar").strip(),
         }
         for key, val in expected_directives.items():
-            pattern = rf"\b{re.escape(key)}\s*=\s*['\"]?{re.escape(val)}['\"]?(?=\s|$|[;\"'`])"
+            pattern = rf"\b{re.escape(key)}\s*=\s*(?P<q>['\"]?){re.escape(val)}(?P=q)(?=\s|$|[;`])"
             if not re.search(pattern, text):
                 missing.append(f"{key}={val!r}")
 
@@ -328,8 +328,17 @@ class TestOperatorRunbook:
         # cannot satisfy the expectation for a different path.
         expectations = (
             (r"\blms\.sqlite3\b", r"\b0600\b", "lms.sqlite3 -> 0600"),
-            (r"/var/lib/live-quiz(?!/)\b", r"\b0700\b", "/var/lib/live-quiz -> 0700"),
-            (r"\bbackups\b", r"\b(?:0700|0600)\b", "backups -> 0700/0600"),
+            (r"/var/lib/live-quiz/?(?=[\s`\"'|]|$)", r"\b0700\b", "/var/lib/live-quiz -> 0700"),
+            (
+                r"/var/lib/live-quiz/backups/(?=[\s`\"'|]|$)",
+                r"\b0700\b",
+                "/var/lib/live-quiz/backups/ -> 0700",
+            ),
+            (
+                r"/var/lib/live-quiz/backups/\*\.sqlite3(?=['\"`\s|]|$)",
+                r"\b0600\b",
+                "/var/lib/live-quiz/backups/*.sqlite3 -> 0600",
+            ),
             (r"\blmsd\.sock\b", r"\b0660\b", "lmsd.sock -> 0660"),
         )
         missing = [
@@ -348,19 +357,30 @@ class TestOperatorRunbook:
         forbidden_patterns = (
             (r"\b(?:user|group)\s*=\s*['\"]?(?:root|0)['\"]?\b", "User/Group=root or 0"),
             (
-                r"\bchmod\s+(?:0*[4-7][4-7][4-7]?|0*[0-7]{2}[4-7]|[ugo]*[ao]\+[rwx]|\+[rw])\b",
+                r"\bchmod(?:\s+-[A-Za-z]+)*\s+['\"]?"
+                r"(?:0*[0-7]?[4-7][4-7][0-7]|0*[0-7]{2,3}[4-7]|0*[0-7]?[0-7][4-7]0"
+                r"|[ugo]*[ago][+=][rwxXst]+|\+[rwxXst]*[rw][rwxXst]*)"
+                r"(?=['\"\s;]|$)",
                 "permissive chmod",
             ),
-            (r"\bumask\s*=\s*['\"]?0*(?:0|22)['\"]?\b", "permissive UMask"),
             (
-                r"\b(?:socketmode|statedirectorymode)\s*=\s*['\"]?0*(?:666|777)['\"]?\b",
-                "world-writable SocketMode/StateDirectoryMode",
+                r"\bumask(?:\s*=\s*|\s+)['\"]?(?!0*77(?=['\"\s;]|$))[0-7]{1,4}(?=['\"\s;]|$)",
+                "permissive umask/UMask",
             ),
             (
-                r"\bstatedirectorymode\s*=\s*['\"]?0*755['\"]?\b",
-                "StateDirectoryMode=0755",
+                r"\bsocketmode\s*=\s*['\"]?"
+                r"(?!0*(?:660|600)(?=['\"\s;]|$))[0-7]{3,4}(?=['\"\s;]|$)",
+                "permissive SocketMode",
             ),
-            (r"--http-host[\s=]+(?:0\.0\.0\.0|::)\b", "non-loopback --http-host"),
+            (
+                r"\bstatedirectorymode\s*=\s*['\"]?"
+                r"(?!0*700(?=['\"\s;]|$))[0-7]{3,4}(?=['\"\s;]|$)",
+                "permissive StateDirectoryMode",
+            ),
+            (
+                r"--http-host[\s=]+['\"]?(?:0\.0\.0\.0|::|\[::\])(?=['\"\s;]|$)",
+                "non-loopback --http-host",
+            ),
         )
         found = [
             label

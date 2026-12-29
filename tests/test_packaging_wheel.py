@@ -22,7 +22,7 @@ SPA_INDEX = SPA_DIST_DIR / "index.html"
 WHEEL_SPA_PREFIX = "live_quiz/web/dist/"
 BUILD_TIMEOUT_SECONDS = 120
 ASSET_LINK_RELS = frozenset({"stylesheet", "preload", "modulepreload", "icon", "manifest"})
-CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)")
+CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE)
 FORBIDDEN_PREFIXES = (
     "tests/",
     "web/",
@@ -36,7 +36,7 @@ FORBIDDEN_PREFIXES = (
     "src/",
 )
 FORBIDDEN_SUBSTRINGS = ("node_modules/", "__pycache__/")
-FORBIDDEN_SUFFIXES = (".pyc", ".sqlite3")
+FORBIDDEN_SUFFIXES = (".pyc", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
 
 
 class _AssetRefParser(HTMLParser):
@@ -219,8 +219,17 @@ def test_wheel_bundles_complete_spa_dist_tree(built_wheel_path: Path) -> None:
     with zipfile.ZipFile(built_wheel_path) as wheel:
         wheel_names = set(wheel.namelist())
 
-    missing = sorted(expected - wheel_names)
+    actual = {
+        name
+        for name in wheel_names
+        if name.startswith(WHEEL_SPA_PREFIX) and not name.endswith("/")
+    }
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
     assert not missing, f"Wheel is missing files from src/live_quiz/web/dist/: {missing}"
+    assert not extra, (
+        f"Wheel contains unexpected stale SPA files under {WHEEL_SPA_PREFIX}: {extra}"
+    )
 
 
 def test_wheel_exposes_all_three_console_scripts(built_wheel_path: Path) -> None:
