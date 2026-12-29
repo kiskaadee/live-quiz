@@ -354,31 +354,30 @@ class TestOperatorRunbook:
         text = _read_runbook()
         # Why: the runbook states enforced modes directly without citing unsafe commands, so any
         # case-insensitive match signals a privilege or permission regression.
+        term = r"(?=['\"\s;`),]|$)"
         forbidden_patterns = (
             (r"\b(?:user|group)\s*=\s*['\"]?(?:root|0)['\"]?\b", "User/Group=root or 0"),
             (
-                r"\bchmod(?:\s+-[A-Za-z]+)*\s+['\"]?"
-                r"(?:0*[0-7]?[4-7][4-7][0-7]|0*[0-7]{2,3}[4-7]|0*[0-7]?[0-7][4-7]0"
-                r"|[ugo]*[ago][+=][rwxXst]+|\+[rwxXst]*[rw][rwxXst]*)"
-                r"(?=['\"\s;]|$)",
+                rf"\bchmod(?:\s+--?[A-Za-z-]+)*\s+['\"]?"
+                rf"(?:0*[0-7]?[0-7][1-7][0-7]|0*[0-7]?[0-7]{{2}}[1-7]|0*[1-7][1-7]"
+                rf"|(?:[ugoa]*[=+-][rwxXst]+,)*[ugo]*[ago][+=][rwxXst]+"
+                rf"|(?:[ugoa]*[=+-][rwxXst]+,)*\+[rwxXst]+){term}",
                 "permissive chmod",
             ),
             (
-                r"\bumask(?:\s*=\s*|\s+)['\"]?(?!0*77(?=['\"\s;]|$))[0-7]{1,4}(?=['\"\s;]|$)",
+                rf"\bumask(?:\s*=\s*|\s+)['\"]?(?!0*[0-7]?77{term})[0-7]{{1,4}}{term}",
                 "permissive umask/UMask",
             ),
             (
-                r"\bsocketmode\s*=\s*['\"]?"
-                r"(?!0*(?:660|600)(?=['\"\s;]|$))[0-7]{3,4}(?=['\"\s;]|$)",
+                rf"\bsocketmode\s*=\s*['\"]?(?!0*(?:660|600){term})[0-7]{{3,4}}{term}",
                 "permissive SocketMode",
             ),
             (
-                r"\bstatedirectorymode\s*=\s*['\"]?"
-                r"(?!0*700(?=['\"\s;]|$))[0-7]{3,4}(?=['\"\s;]|$)",
+                rf"\bstatedirectorymode\s*=\s*['\"]?(?!0*700{term})[0-7]{{3,4}}{term}",
                 "permissive StateDirectoryMode",
             ),
             (
-                r"--http-host[\s=]+['\"]?(?:0\.0\.0\.0|::|\[::\])(?=['\"\s;]|$)",
+                rf"--http-host[\s=]+['\"]?(?:0\.0\.0\.0|::|\[::\]){term}",
                 "non-loopback --http-host",
             ),
         )
