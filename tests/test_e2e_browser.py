@@ -19,9 +19,12 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import ConsoleMessage, Request, expect, sync_playwright
 
 from live_quiz.store.admin import provision_db
+
+pytestmark = pytest.mark.e2e
 
 
 def _resolve_script(name: str) -> Path:
