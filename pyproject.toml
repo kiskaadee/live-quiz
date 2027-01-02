@@ -53,6 +53,9 @@ artifacts = ["src/live_quiz/web/dist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "e2e: end-to-end subprocess and headless browser tests",
+]
 
 [tool.ruff]
 line-length = 100

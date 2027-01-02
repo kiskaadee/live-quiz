@@ -19,9 +19,12 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import ConsoleMessage, Request, expect, sync_playwright
 
 from live_quiz.store.admin import provision_db
+
+pytestmark = pytest.mark.e2e
 
 
 def _resolve_script(name: str) -> Path:
@@ -676,6 +679,9 @@ def test_browser_visibility_change_resyncs_session(tmp_path: Path) -> None:
             try:
                 page = browser.new_page()
                 page.on("request", on_request)
+                # Why: AC-TIM-05 / CR-40 — install fake clock before load so setInterval
+                # polling/ticking is deterministic instead of relying on wall-clock sleeps.
+                page.clock.install()
 
                 page.goto(launch_url, wait_until="networkidle")
                 expect(page.locator('[data-testid="timer-indicator"]')).to_be_visible()
@@ -683,8 +689,23 @@ def test_browser_visibility_change_resyncs_session(tmp_path: Path) -> None:
                 initial_count = len(session_get_requests)
                 assert initial_count >= 1
 
-                # Switch tab visibility to hidden and confirm timer stops and zero polling occurs.
+                # Positive control while visible: prove the fake clock actively drives the
+                # countdown before asserting that it pauses when hidden.
                 timer = page.locator('[data-testid="timer-indicator"]')
+                timer_before_tick = timer.inner_text()
+                # Why: AC-TIM-05 / CR-02 — prove page.clock drives the countdown interval
+                # while visible so the hidden-state pause assertion cannot pass vacuously.
+                page.clock.run_for(2000)
+                assert timer.inner_text() != timer_before_tick, (
+                    f"Timer did not advance while document was visible: "
+                    f"before={timer_before_tick!r}, after={timer.inner_text()!r}"
+                )
+                assert len(session_get_requests) == initial_count, (
+                    f"Unexpected /api/session request during visible ticking: "
+                    f"before={initial_count}, after={len(session_get_requests)}"
+                )
+
+                # Switch tab visibility to hidden and confirm timer stops and zero polling occurs.
                 page.evaluate(
                     """() => {
                         Object.defineProperty(document, 'visibilityState', {
@@ -695,7 +716,9 @@ def test_browser_visibility_change_resyncs_session(tmp_path: Path) -> None:
                     }"""
                 )
                 timer_while_hidden = timer.inner_text()
-                page.wait_for_timeout(2200)
+                # Why: AC-TIM-05 / CR-40 — advance the fake clock past two 1s intervals
+                # without incurring a real wall-clock sleep.
+                page.clock.run_for(2500)
                 assert timer.inner_text() == timer_while_hidden, (
                     f"Timer ticked while document was hidden: "
                     f"before={timer_while_hidden!r}, after={timer.inner_text()!r}"

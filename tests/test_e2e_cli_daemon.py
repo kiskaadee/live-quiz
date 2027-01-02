@@ -19,7 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+import pytest
+
 from live_quiz.store.admin import provision_db
+
+pytestmark = pytest.mark.e2e
 
 
 def _resolve_script(name: str) -> Path:

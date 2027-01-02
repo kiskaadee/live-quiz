@@ -64,7 +64,7 @@ AGENTS.md           # Project tracking and engineering contract
 
 ## Development & Verification
 
-Requires **Python 3.11+**, [`uv`](https://docs.astral.sh/uv/), and **Linux** (primary target; **WSL2 with systemd** recommended on Windows to preserve POSIX UID isolation, UDS IPC, and systemd units).
+Requires **Python 3.11+**, [`uv`](https://docs.astral.sh/uv/), and **Linux** (primary target; **WSL2 with systemd** recommended on Windows to preserve POSIX UID isolation, UDS IPC, and systemd units). On **NixOS**, run `nix develop` to enter a shell with `python311`, `uv`, `nodejs_22`, and the Chromium shared libraries on `LD_LIBRARY_PATH` so `uv run playwright install chromium` and browser E2E tests work without FHS `/lib`.
 
 ```bash
 # Install dependencies (including dev tools)
@@ -73,10 +73,14 @@ uv sync
 # Build the offline quiz SPA into src/live_quiz/web/dist/ (required for browser E2E)
 npm --prefix web ci && npm --prefix web run build
 
-# Run the quality gates
+# Run the quality gates (full test suite, matching CI)
 uv run pytest
 uv run ruff check .
 uv run pyright
+
+# Optional pytest subsets for faster local iteration
+uv run pytest -m "not e2e"  # unit and integration tests only
+uv run pytest -m e2e        # subprocess and headless browser E2E tests only
 ```
 
 `pyproject.toml` exposes the `lmsd`, `lmsd-admin`, and `learningctl` console scripts covering daemon lifecycle, out-of-band SQLite administration (`provision`, `health`, `migrate`, `backup`, `restore`), workspace, catalog, observation, offline validation, assessment registration/listing, session timing, evaluation rubric gating, debrief interactions, consolidation, mastery queries, rubric-free export, and loopback HTTP/SPA quiz delivery (host deployment and operator runbook live in [packaging/README.md](packaging/README.md); `skills/` follows in `M3`).
